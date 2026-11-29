@@ -91,6 +91,24 @@ function createWindow() {
         }
     });
 
+    // Handle load failures gracefully to prevent white screens
+    mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
+        console.error(`[Electron] Page failed to load: ${errorDescription} (${errorCode}) at ${validatedURL}`);
+        if (app.isPackaged && mainWindow && !mainWindow.isDestroyed()) {
+            setTimeout(() => {
+                mainWindow?.loadFile(path.join(__dirname, '../dist/index.html'));
+            }, 1000);
+        }
+    });
+
+    // Handle render process crash / unresponsiveness
+    mainWindow.webContents.on('render-process-gone', (_event, details) => {
+        console.error(`[Electron] Render process gone: reason=${details.reason}, exitCode=${details.exitCode}`);
+        if (details.reason !== 'clean-exit' && mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.reload();
+        }
+    });
+
     if (app.isPackaged) {
         mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
     } else {
@@ -279,3 +297,8 @@ function registerBlockedShortcuts() {
         } catch (_) { /* Some shortcuts may not register on all OSes */ }
     });
 }
+
+// Global uncaught exception protection
+process.on('uncaughtException', (error) => {
+    console.error('[Electron] Uncaught main process exception:', error);
+});

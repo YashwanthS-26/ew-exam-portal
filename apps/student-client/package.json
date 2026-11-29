@@ -2,7 +2,7 @@
   "name": "ew-shiken-student-client",
   "productName": "EW SHIKEN",
   "private": true,
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "EW SHIKEN",
   "description": "Student Client for EW SHIKEN",
   "main": "dist-electron/main.js",
@@ -11,7 +11,7 @@
     "win": {
       "target": "nsis",
       "icon": "public/icon.png",
-      "artifactName": "${productName} Setup 1.1.${ext}"
+      "artifactName": "${productName} Setup 1.2.${ext}"
     },
     "directories": {
       "output": "dist-app"

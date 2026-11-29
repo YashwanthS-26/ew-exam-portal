@@ -61,12 +61,12 @@ export default function ExamManagement() {
                 const { data } = await api.get('/exams/app-version');
                 return data as { requiredVersion: string; minimumSupportedVersion?: string };
             } catch {
-                return { requiredVersion: '1.1' };
+                return { requiredVersion: '1.2' };
             }
         },
         staleTime: 60000,
     });
-    const requiredAppVersion = versionInfo?.requiredVersion || '1.1';
+    const requiredAppVersion = versionInfo?.requiredVersion || '1.2';
 
     const filteredExams = exams?.filter((e: Exam) => {
         const matchesFilter = filter === 'ALL' || e.status === filter;

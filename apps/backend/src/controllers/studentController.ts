@@ -2,122 +2,20 @@ import { Request, Response } from 'express';
 import { supabase } from '../config/supabase';
 import { StudentAttempt } from '@ew-exam-portal/shared';
 import { validateAppVersion } from '../config/version';
+import { joinExam as examJoinExam } from './examController';
 
-// Student joining the exam
+// Student joining the exam - delegates to authoritative examController.joinExam for 100% route consistency
 export const joinExam = async (req: Request, res: Response) => {
-    try {
-        const { name, rollNumber, examCode, ipAddress, machineName, app_version, appVersion } = req.body;
-
-        if (!name || !rollNumber || !examCode) {
-            return res.status(400).json({ error: 'Missing required fields' });
-        }
-
-        // Validate application version
-        const versionCheck = validateAppVersion(app_version || appVersion);
-        if (!versionCheck.valid) {
-            return res.status(400).json({
-                error: 'Application Update Required',
-                details: `Your application version is outdated or not supported for this examination. Required version: ${versionCheck.requiredVersion}. Installed version: ${versionCheck.clientVersion}. Please contact your examination administrator to get the latest application setup.`,
-                required_version: versionCheck.requiredVersion,
-                installed_version: versionCheck.clientVersion,
-            });
-        }
-
-        // Find the exam
-        const { data: exam, error: examError } = await supabase
-            .from('exams')
-            .select('*')
-            .eq('exam_code', examCode)
-            .single();
-
-        if (examError || !exam) {
-            return res.status(404).json({ error: 'Exam not found' });
-        }
-
-        if (exam.status !== 'PUBLISHED') {
-            return res.status(403).json({ error: 'Exam is not active' });
-        }
-
-        // Check time rules
-        const now = new Date();
-        const startTime = new Date(exam.start_time);
-        const windowEnd = new Date(startTime.getTime() + exam.cooldown_minutes * 60000);
-
-        if (now < startTime) {
-            return res.status(403).json({ error: 'Exam has not started yet' });
-        }
-
-        if (now > windowEnd) {
-            return res.status(403).json({ error: 'Exam entry window has closed' });
-        }
-
-        // Check if attempt exists (Reconnect)
-        let { data: attempt } = await supabase
-            .from('student_attempts')
-            .select('*')
-            .eq('exam_id', exam.id)
-            .eq('roll_number', rollNumber)
-            .single();
-
-        if (attempt) {
-            // Check if already ended
-            if (['SUBMITTED', 'ENDED_BY_ADMIN', 'AUTO_SUBMITTED'].includes(attempt.status)) {
-                return res.status(403).json({ error: 'Your exam session has already ended' });
-            }
-
-            // Update reconnect status
-            await supabase
-                .from('student_attempts')
-                .update({ status: 'ACTIVE', ip_address: ipAddress, machine_name: machineName })
-                .eq('id', attempt.id);
-
-            return res.status(200).json({
-                message: 'Reconnected successfully',
-                attemptId: attempt.id,
-                examId: exam.id
-            });
-        }
-
-        // Assign randomized questions
-        const { data: questions } = await supabase
-            .from('questions')
-            .select('id')
-            .eq('exam_id', exam.id);
-
-        let assignedIds: string[] = [];
-        if (questions) {
-            let shuffled = questions.sort(() => 0.5 - Math.random());
-            assignedIds = shuffled.slice(0, exam.questions_to_display).map(q => q.id);
-        }
-
-        // Create new attempt
-        const { data: newAttempt, error: attemptError } = await supabase
-            .from('student_attempts')
-            .insert([{
-                exam_id: exam.id,
-                student_name: name,
-                roll_number: rollNumber,
-                ip_address: ipAddress,
-                machine_name: machineName,
-                status: 'ACTIVE',
-                start_time: new Date().toISOString(),
-                assigned_question_ids: assignedIds
-            }])
-            .select()
-            .single();
-
-        if (attemptError) throw attemptError;
-
-        res.status(201).json({
-            message: 'Joined exam successfully',
-            attemptId: newAttempt.id,
-            examId: exam.id
-        });
-
-    } catch (err) {
-        console.error('Join exam error:', err);
-        res.status(500).json({ error: 'Internal server error' });
-    }
+    // Normalize aliases so /api/attempts/join and /api/exams/join accept identical parameters
+    req.body = {
+        ...req.body,
+        exam_code: req.body?.exam_code || req.body?.examCode,
+        student_name: req.body?.student_name || req.body?.name,
+        roll_number: req.body?.roll_number || req.body?.rollNumber,
+        department: req.body?.department,
+        app_version: req.body?.app_version || req.body?.appVersion,
+    };
+    return examJoinExam(req, res);
 };
 
 export const getQuestionsForAttempt = async (req: Request, res: Response) => {

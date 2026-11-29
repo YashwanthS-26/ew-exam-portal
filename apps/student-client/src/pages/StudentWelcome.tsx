@@ -45,10 +45,10 @@ export default function StudentWelcome() {
     const [screen, setScreen] = useState<Screen>(isElectron ? 'scan' : 'code');
     const [blockedApps, setBlockedApps] = useState<string[]>([]);
     const [scanning, setScanning] = useState(false);
-    const [clientAppVersion, setClientAppVersion] = useState<string>('1.1');
+    const [clientAppVersion, setClientAppVersion] = useState<string>('1.2');
     const [versionDetails, setVersionDetails] = useState({
-        requiredVersion: '1.1',
-        installedVersion: '1.1',
+        requiredVersion: '1.2',
+        installedVersion: '1.2',
     });
 
     // Step 1: exam code
@@ -166,7 +166,7 @@ export default function StudentWelcome() {
             if (!res.ok) {
                 if (data.error === 'Application Update Required' || data.required_version) {
                     setVersionDetails({
-                        requiredVersion: data.required_version || '1.1',
+                        requiredVersion: data.required_version || '1.2',
                         installedVersion: data.installed_version || clientAppVersion || 'Unknown',
                     });
                     setScreen('version_error');
@@ -185,6 +185,7 @@ export default function StudentWelcome() {
                 rollNumber: registerNumber.trim(),
                 department: department.trim(),
                 appVersion: clientAppVersion,
+                existingAnswers: data.existingAnswers || data.answers || {},
             }));
             navigate('/exam');
         } catch {

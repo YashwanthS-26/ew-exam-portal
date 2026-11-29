@@ -42,6 +42,7 @@ interface ExamSession {
     studentName: string;
     rollNumber: string;
     appVersion?: string;
+    existingAnswers?: Record<string, string>;
 }
 
 type QuestionStatus = 'not_visited' | 'answered' | 'marked_review' | 'current' | 'locked';
@@ -92,18 +93,31 @@ export default function ExamInterface() {
 
     useEffect(() => {
         if (!session) return;
-        getAllAnswersForAttempt(session.attemptId).then(loaded => {
+        const remoteAnswers = session.existingAnswers || {};
+        getAllAnswersForAttempt(session.attemptId).then(async (loaded) => {
+            const merged = { ...remoteAnswers, ...loaded };
+            // Ensure remote answers are persisted to local IndexedDB for offline resilience
+            for (const [qid, opt] of Object.entries(remoteAnswers)) {
+                if (loaded[qid] === undefined && opt) {
+                    try {
+                        await saveAnswerLocal(session.attemptId, qid, opt);
+                    } catch (e) {
+                        console.warn('[Hydration] Failed to save answer locally:', e);
+                    }
+                }
+            }
             setAnswers(prev => {
-                const merged = { ...prev, ...loaded };
+                const finalAnswers = { ...prev, ...merged };
+                answersRef.current = finalAnswers;
                 if (Boolean(session.exam?.lock_question_navigation) && session.questions?.length > 0) {
-                    const firstUnanswered = session.questions.findIndex(q => !merged[q.id]);
+                    const firstUnanswered = session.questions.findIndex(q => !finalAnswers[q.id]);
                     if (firstUnanswered !== -1) {
                         setCurrentIdx(firstUnanswered);
                     } else {
                         setCurrentIdx(session.questions.length - 1);
                     }
                 }
-                return merged;
+                return finalAnswers;
             });
         });
     }, [session]);
@@ -329,27 +343,75 @@ export default function ExamInterface() {
             }
         }
 
+        let confirmed = false;
         const socket = socketRef.current;
-        if (socket && session) {
-            socket.emit('submit_exam', {
-                attemptId: session.attemptId,
-                examId: session.exam.id,
-                reason,
+        if (socket && socket.connected && session) {
+            const socketResult = await new Promise<{ success: boolean; result?: any }>((resolve) => {
+                const timer = setTimeout(() => {
+                    socket.off('exam_submitted', handler);
+                    resolve({ success: false });
+                }, 3000);
+
+                const handler = (data: any) => {
+                    clearTimeout(timer);
+                    resolve({ success: true, result: data?.result });
+                };
+
+                socket.once('exam_submitted', handler);
+                socket.emit('submit_exam', {
+                    attemptId: session.attemptId,
+                    examId: session.exam.id,
+                    reason,
+                });
             });
-            socket.once('exam_submitted', (data: any) => {
-                if (data.result && session.exam.show_results_to_students) {
-                    setResult(data.result);
+
+            if (socketResult.success) {
+                confirmed = true;
+                if (socketResult.result && session.exam.show_results_to_students) {
+                    setResult(socketResult.result);
                 }
-                setSubmitted(true);
-                setIsSubmitting(false);
-                sessionStorage.removeItem('examSession');
-            });
+            }
         }
-        setTimeout(() => {
+
+        // HTTP Fallback if socket is disconnected or failed to acknowledge within 3s
+        if (!confirmed && session) {
+            console.warn('[SUBMIT] Socket submission unconfirmed, initiating HTTP fallback to /api/attempts/:attemptId/submit');
+            let httpRetries = 0;
+            const maxHttpRetries = 3;
+            while (!confirmed && httpRetries < maxHttpRetries) {
+                try {
+                    const res = await fetch(`${API_URL}/api/attempts/${session.attemptId}/submit`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ reason }),
+                        signal: AbortSignal.timeout(8000),
+                    });
+                    if (res.ok) {
+                        const data = await res.json().catch(() => ({}));
+                        confirmed = true;
+                        if (data.result && session.exam.show_results_to_students) {
+                            setResult(data.result);
+                        }
+                    } else {
+                        throw new Error(`HTTP ${res.status}`);
+                    }
+                } catch (err) {
+                    httpRetries++;
+                    if (httpRetries < maxHttpRetries) {
+                        await new Promise(r => setTimeout(r, 1000 * httpRetries));
+                    }
+                }
+            }
+        }
+
+        if (confirmed) {
             setSubmitted(true);
             setIsSubmitting(false);
             sessionStorage.removeItem('examSession');
-        }, 5000);
+        } else {
+            setIsSubmitting(false);
+            alert('Submission could not be confirmed by the server due to network issues. Your answers are saved locally on this machine. Please check your network connection and click Submit Exam again.');
+        }
     };
 
     const pushAllAnswersNow = useCallback(async () => {
@@ -465,8 +527,34 @@ export default function ExamInterface() {
 
     if (!session) return null;
 
-    const questions = session.questions;
-    const currentQ = questions[currentIdx];
+    const questions = session.questions || [];
+
+    if (questions.length === 0) {
+        return (
+            <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6 font-sans">
+                <div className="bg-white border border-slate-200 rounded-3xl p-8 max-w-md w-full text-center shadow-lg">
+                    <div className="w-16 h-16 bg-amber-50 border border-amber-200 rounded-2xl flex items-center justify-center mx-auto mb-4 text-amber-500">
+                        <AlertTriangle size={36} />
+                    </div>
+                    <h2 className="text-xl font-bold text-slate-900 mb-2">No Questions Loaded</h2>
+                    <p className="text-slate-500 text-sm mb-6 leading-relaxed">
+                        The examination questions could not be loaded for this session. Please reconnect or contact your invigilator.
+                    </p>
+                    <button
+                        onClick={() => {
+                            sessionStorage.removeItem('examSession');
+                            navigate('/');
+                        }}
+                        className="w-full py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-semibold transition-colors cursor-pointer"
+                    >
+                        Return to Login
+                    </button>
+                </div>
+            </div>
+        );
+    }
+
+    const currentQ = questions[Math.min(currentIdx, questions.length - 1)];
     const isNavLocked = Boolean(session.exam?.lock_question_navigation);
     const isCurrentAnswered = Boolean(currentQ && answers[currentQ.id] !== null && answers[currentQ.id] !== undefined && answers[currentQ.id] !== '');
 
@@ -734,7 +822,7 @@ export default function ExamInterface() {
 
                             {/* Options */}
                             <div className="flex flex-col gap-3">
-                                {currentQ.options.map((opt, i) => {
+                                {(currentQ.options || []).map((opt, i) => {
                                     const selected = answers[currentQ.id] === opt.id;
                                     const char = String.fromCharCode(65 + i); // A, B, C, D...
                                     return (

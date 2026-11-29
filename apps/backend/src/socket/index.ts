@@ -214,16 +214,14 @@ export const setupSocketHandlers = (io: Server) => {
 
         // ─── STUDENT ─────────────────────────────────────────────────────────
         socket.on('join_exam', async (payload: { examId: string; attemptId: string; name: string; rollNumber: string; appVersion?: string }) => {
-            if (payload.appVersion) {
-                const versionCheck = validateAppVersion(payload.appVersion);
-                if (!versionCheck.valid) {
-                    socket.emit('version_error', {
-                        error: 'Application Update Required',
-                        details: `Your application version is outdated or not supported for this examination. Required version: ${versionCheck.requiredVersion}. Installed version: ${versionCheck.clientVersion}.`
-                    });
-                    socket.disconnect(true);
-                    return;
-                }
+            const versionCheck = validateAppVersion(payload?.appVersion);
+            if (!versionCheck.valid) {
+                socket.emit('version_error', {
+                    error: 'Application Update Required',
+                    details: `Your application version is outdated or not supported for this examination. Required version: ${versionCheck.requiredVersion}. Installed version: ${versionCheck.clientVersion}.`
+                });
+                socket.disconnect(true);
+                return;
             }
 
             socket.join(`exam:${payload.examId}`);

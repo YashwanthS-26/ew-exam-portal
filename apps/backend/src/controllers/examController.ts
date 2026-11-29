@@ -176,6 +176,20 @@ export const addQuestions = async (req: Request, res: Response) => {
             return res.status(400).json({ error: 'Questions must be an array' });
         }
 
+        const { data: exam, error: examErr } = await supabase
+            .from('exams')
+            .select('status')
+            .eq('id', id)
+            .single();
+
+        if (examErr || !exam) {
+            return res.status(404).json({ error: 'Exam not found' });
+        }
+
+        if (exam.status !== 'DRAFT') {
+            return res.status(403).json({ error: 'Cannot modify questions for a published or active exam' });
+        }
+
         const { error: deleteError } = await supabase.from('questions').delete().eq('exam_id', id);
         if (deleteError) throw deleteError;
 
@@ -473,6 +487,20 @@ export const addSingleQuestion = async (req: Request, res: Response) => {
             return res.status(400).json({ error: 'Question text is required' });
         }
 
+        const { data: exam, error: examErr } = await supabase
+            .from('exams')
+            .select('status')
+            .eq('id', id)
+            .single();
+
+        if (examErr || !exam) {
+            return res.status(404).json({ error: 'Exam not found' });
+        }
+
+        if (exam.status !== 'DRAFT') {
+            return res.status(403).json({ error: 'Cannot modify questions for a published or active exam' });
+        }
+
         const options: any[] = q.options || [];
         const optionLetters = ['A', 'B', 'C', 'D'];
         const correctIndex = options.findIndex((o: any) => o.isCorrect === true);
@@ -512,6 +540,21 @@ export const addSingleQuestion = async (req: Request, res: Response) => {
 export const deleteSingleQuestion = async (req: Request, res: Response) => {
     try {
         const { id, qid } = req.params;
+
+        const { data: exam, error: examErr } = await supabase
+            .from('exams')
+            .select('status')
+            .eq('id', id)
+            .single();
+
+        if (examErr || !exam) {
+            return res.status(404).json({ error: 'Exam not found' });
+        }
+
+        if (exam.status !== 'DRAFT') {
+            return res.status(403).json({ error: 'Cannot modify questions for a published or active exam' });
+        }
+
         const { error } = await supabase.from('questions').delete().eq('id', qid).eq('exam_id', id);
         if (error) return res.status(400).json({ error: error.message });
 
@@ -842,10 +885,28 @@ export const joinExam = async (req: Request, res: Response) => {
             remainingSeconds = totalDurationSec;
         }
 
+        // Fetch existing answers if this is a reconnect or resuming attempt
+        let existingAnswersMap: Record<string, string> = {};
+        if (existingAttempt && attemptId) {
+            const { data: dbAnswers } = await supabase
+                .from('student_answers')
+                .select('question_id, selected_option')
+                .eq('attempt_id', attemptId);
+            if (dbAnswers) {
+                for (const ans of dbAnswers) {
+                    if (ans.question_id && ans.selected_option) {
+                        existingAnswersMap[ans.question_id] = ans.selected_option;
+                    }
+                }
+            }
+        }
+
         // Return everything the student client needs
         res.status(200).json({
             attemptId: attemptId,
             remaining_seconds: remainingSeconds,
+            existingAnswers: existingAnswersMap,
+            answers: existingAnswersMap,
             exam: {
                 id: exam.id,
                 title: exam.title,
