@@ -62,6 +62,14 @@ app.use('/api/attempts', studentRoutes);
 app.use('/api/question-bank', questionBankRoutes);
 app.use('/api/invigilator', invigilatorRoutes);
 
+// Global Express error handler so an isolated route error never takes down the server
+app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  console.error('[EXPRESS ERROR]', err);
+  if (!res.headersSent) {
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
 import { initRedis } from './redisClient';
 import { startRedisSyncWorker } from './redisSyncWorker';
 
@@ -88,6 +96,12 @@ const shutdown = () => {
 
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
+process.on('unhandledRejection', (reason) => {
+  console.error('[UNHANDLED REJECTION]', reason);
+});
+process.on('uncaughtException', (err) => {
+  console.error('[UNCAUGHT EXCEPTION]', err);
+});
 
 // Trigger nodemon restart
 

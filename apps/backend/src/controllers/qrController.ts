@@ -59,7 +59,7 @@ export const invigilatorAuthMiddleware = async (
         const tokenHash = hashToken(token);
         const { data: tokenRow, error: tokErr } = await supabase
             .from('invigilator_access_tokens')
-            .select('id, exam_id, is_revoked, label')
+            .select('id, exam_id, is_revoked, label, exam:exams(id, title, exam_code, status, qr_verification_enabled)')
             .eq('token_hash', tokenHash)
             .single();
 
@@ -75,13 +75,17 @@ export const invigilatorAuthMiddleware = async (
             return;
         }
 
-        const { data: exam, error: examErr } = await supabase
-            .from('exams')
-            .select('id, title, exam_code, status, qr_verification_enabled')
-            .eq('id', tokenRow.exam_id)
-            .single();
+        let exam = Array.isArray((tokenRow as any).exam) ? (tokenRow as any).exam[0] : (tokenRow as any).exam;
+        if (!exam) {
+            const { data: examData } = await supabase
+                .from('exams')
+                .select('id, title, exam_code, status, qr_verification_enabled')
+                .eq('id', tokenRow.exam_id)
+                .single();
+            exam = examData;
+        }
 
-        if (examErr || !exam) {
+        if (!exam) {
             res.status(404).json({ error: 'Authorized examination not found.' });
             return;
         }
@@ -493,6 +497,7 @@ export const requestQrVerification = async (req: Request, res: Response) => {
             .eq('attempt_id', attempt.id)
             .maybeSingle();
 
+        let isNewlyCreatedQr = false;
         if (!qrRow) {
             const verificationId = crypto.randomUUID();
             const tokenNonce = generateQrNonce();
@@ -530,6 +535,7 @@ export const requestQrVerification = async (req: Request, res: Response) => {
                 return res.status(500).json({ error: qrErr?.message || 'Failed to create QR verification token.' });
             } else {
                 qrRow = insertedQr;
+                isNewlyCreatedQr = true;
             }
         }
 
@@ -558,12 +564,14 @@ export const requestQrVerification = async (req: Request, res: Response) => {
             })
             : null;
 
-        emitQrStatusToMonitor(exam.id, {
-            attemptId: attempt.id,
-            verificationStatus: qrRow.status,
-            name: attempt.student_name,
-            rollNumber: attempt.roll_number,
-        });
+        if (isNewlyCreatedQr) {
+            emitQrStatusToMonitor(exam.id, {
+                attemptId: attempt.id,
+                verificationStatus: qrRow.status,
+                name: attempt.student_name,
+                rollNumber: attempt.roll_number,
+            });
+        }
 
         return res.status(200).json({
             qrRequired: true,
@@ -693,7 +701,7 @@ export const scanStudentQr = async (req: Request, res: Response) => {
 
         const parsed = parseStudentQrToken(rawQr);
         if (!parsed) {
-            const limit = checkRateLimit(`inv_scan_fail:${ip}`, 30, 60_000);
+            const limit = checkRateLimit(`inv_scan_fail:${ip}`, 60, 60_000);
             if (!limit.allowed) {
                 return res.status(429).json({ error: `Too many invalid scan attempts. Retry in ${limit.retryAfterSeconds}s.` });
             }
@@ -715,7 +723,7 @@ export const scanStudentQr = async (req: Request, res: Response) => {
         }
 
         if (!verifyPresentedQrToken(parsed.rawToken, qrRow)) {
-            checkRateLimit(`inv_scan_fail:${ip}`, 30, 60_000);
+            checkRateLimit(`inv_scan_fail:${ip}`, 60, 60_000);
             return res.status(400).json({ error: 'QR signature validation failed. Ask the student to refresh their screen.' });
         }
 

@@ -325,6 +325,7 @@ export default function StudentWelcome() {
 
         socket.on('connect', onConnect);
         socket.on('disconnect', onDisconnect);
+        socket.on('connect_error', onDisconnect);
         socket.on('qr:status', onQrStatus);
         socket.on('qr:exam_ended', onExamEnded);
 
@@ -335,6 +336,7 @@ export default function StudentWelcome() {
         return () => {
             socket.off('connect', onConnect);
             socket.off('disconnect', onDisconnect);
+            socket.off('connect_error', onDisconnect);
             socket.off('qr:status', onQrStatus);
             socket.off('qr:exam_ended', onExamEnded);
             socket.disconnect();
