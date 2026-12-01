@@ -54,11 +54,13 @@ import authRoutes from './routes/authRoutes';
 import examRoutes from './routes/examRoutes';
 import studentRoutes from './routes/studentRoutes';
 import questionBankRoutes from './routes/questionBankRoutes';
+import invigilatorRoutes from './routes/invigilatorRoutes';
 
 app.use('/api/auth', authRoutes);
 app.use('/api/exams', examRoutes);
 app.use('/api/attempts', studentRoutes);
 app.use('/api/question-bank', questionBankRoutes);
+app.use('/api/invigilator', invigilatorRoutes);
 
 import { initRedis } from './redisClient';
 import { startRedisSyncWorker } from './redisSyncWorker';

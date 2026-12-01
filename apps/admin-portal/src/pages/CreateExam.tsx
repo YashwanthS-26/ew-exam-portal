@@ -14,7 +14,8 @@ import {
     Shuffle,
     LayoutTemplate,
     RefreshCw,
-    Lock
+    Lock,
+    QrCode
 } from 'lucide-react';
 
 export default function CreateExam() {
@@ -30,6 +31,7 @@ export default function CreateExam() {
         option_randomization_enabled: true,
         show_results_to_students: false,
         lock_question_navigation: false,
+        qr_verification_enabled: false,
     });
     
     const [savedId, setSavedId] = useState<string | null>(null);
@@ -220,6 +222,21 @@ export default function CreateExam() {
                                         <div className="w-11 h-6 bg-slate-300 peer-focus:outline-none peer-focus:ring-2 peer-focus:ring-offset-2 peer-focus:ring-primary rounded-full peer peer-checked:after:translate-x-5 peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-primary"></div>
                                     </label>
                                 </div>
+                                <div className="flex items-center justify-between p-4 rounded-lg border border-slate-200 bg-slate-50">
+                                    <div>
+                                        <h3 className="text-sm font-semibold text-slate-900">QR Code Verification</h3>
+                                        <p className="text-xs text-slate-500 mt-0.5">When enabled, students must display their QR code and receive approval from an invigilator before starting the examination.</p>
+                                    </div>
+                                    <label className="relative inline-flex items-center cursor-pointer shrink-0 ml-4">
+                                        <input 
+                                            checked={examData.qr_verification_enabled} 
+                                            onChange={e => setExamData({...examData, qr_verification_enabled: e.target.checked})} 
+                                            className="sr-only peer" 
+                                            type="checkbox" 
+                                        />
+                                        <div className="w-11 h-6 bg-slate-300 peer-focus:outline-none peer-focus:ring-2 peer-focus:ring-offset-2 peer-focus:ring-primary rounded-full peer peer-checked:after:translate-x-5 peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-primary"></div>
+                                    </label>
+                                </div>
                             </div>
                         </div>
 
@@ -318,6 +335,10 @@ export default function CreateExam() {
                                     <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border ${examData.lock_question_navigation ? 'bg-amber-50 border-amber-200 text-amber-700' : 'bg-slate-50 border-slate-200 text-slate-400'}`}>
                                         <Lock size={14} className={examData.lock_question_navigation ? "text-amber-600" : "text-slate-400"} />
                                         {examData.lock_question_navigation ? 'Navigation Locked' : 'Free Navigation'}
+                                    </span>
+                                    <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border ${examData.qr_verification_enabled ? 'bg-blue-50 border-blue-200 text-blue-700' : 'bg-slate-50 border-slate-200 text-slate-400'}`}>
+                                        <QrCode size={14} className={examData.qr_verification_enabled ? "text-blue-600" : "text-slate-400"} />
+                                        {examData.qr_verification_enabled ? 'QR Verification ON' : 'QR Verification OFF'}
                                     </span>
                                 </div>
                             </div>

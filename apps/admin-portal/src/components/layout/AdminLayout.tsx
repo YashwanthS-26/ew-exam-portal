@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { NavLink, Outlet, useNavigate, useLocation } from 'react-router-dom';
-import { LayoutDashboard, FileText, BarChart3, Plus, Menu, Search, Bell, HelpCircle, X, BookOpen } from 'lucide-react';
+import { LayoutDashboard, FileText, BarChart3, Plus, Menu, Search, Bell, HelpCircle, X, BookOpen, QrCode } from 'lucide-react';
 
 export default function AdminLayout() {
     const navigate = useNavigate();
@@ -67,6 +67,16 @@ export default function AdminLayout() {
                 >
                     <BookOpen size={18} />
                     <span>Question Bank</span>
+                </NavLink>
+
+                <NavLink 
+                    to="/invigilator-access" 
+                    className={({ isActive }) => `flex items-center gap-3 px-3 py-2.5 rounded-md transition-colors text-sm font-medium ${
+                        isActive ? 'bg-slate-100 text-slate-900' : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                    }`}
+                >
+                    <QrCode size={18} />
+                    <span>Invigilator Portal</span>
                 </NavLink>
             </nav>
         </>

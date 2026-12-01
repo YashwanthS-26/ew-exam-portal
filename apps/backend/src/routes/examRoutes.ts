@@ -5,6 +5,14 @@ import {
     deleteExam, addSingleQuestion, deleteSingleQuestion, joinExam,
     validateExam, grantReattempt, resumeExam, getLiveMonitoring, getAppVersionConfig
 } from '../controllers/examController';
+import {
+    getInvigilatorLink,
+    getQrStatusFallback,
+    requestQrVerification,
+    resetStudentQrVerification,
+    revokeInvigilatorLink,
+    rotateInvigilatorLink,
+} from '../controllers/qrController';
 import { authMiddleware } from '../middleware/authMiddleware';
 
 const router = Router();
@@ -14,6 +22,8 @@ router.get('/app-version', getAppVersionConfig); // Authoritative application ve
 router.get('/stats', getStats);
 router.get('/results', getAllResults);
 router.post('/join', joinExam);              // Student joins exam
+router.post('/qr-request', requestQrVerification); // Student QR verification init/recovery
+router.get('/qr-status/:attemptId', getQrStatusFallback); // Low-frequency fallback only when socket disconnected
 router.get('/validate/:examCode', validateExam);  // Validate exam code (step 1)
 router.get('/', getExams);
 
@@ -45,5 +55,11 @@ router.post('/:id/reattempt', authMiddleware, grantReattempt);
 
 // Resume exam for a student
 router.post('/:id/resume', authMiddleware, resumeExam);
+
+// Admin QR verification & Invigilator link controls
+router.get('/:id/invigilator-link', authMiddleware, getInvigilatorLink);
+router.post('/:id/invigilator-link/rotate', authMiddleware, rotateInvigilatorLink);
+router.post('/:id/invigilator-link/revoke', authMiddleware, revokeInvigilatorLink);
+router.post('/:id/qr-reset', authMiddleware, resetStudentQrVerification);
 
 export default router;

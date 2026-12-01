@@ -3,12 +3,50 @@ import { supabase } from '../config/supabase';
 import { evaluateExam } from '../controllers/evaluationController';
 import { flushAttemptToSupabase } from '../redisSyncWorker';
 import { validateAppVersion } from '../config/version';
+import { verifySubscribeSignature } from '../utils/qrVerification';
 
 // Track active exams and connected students in memory for speed
 // Keyed by examId
 export const liveExams: Map<string, { examId: string; examCode: string; startedAt: string; students: Map<string, any> }> = new Map();
 
+let ioInstance: Server | null = null;
+
+export const emitQrStatusToAttempt = (
+    attemptId: string,
+    payload: {
+        attemptId: string;
+        verificationId: string;
+        status: string;
+        scannedAt?: string | null;
+        decidedAt?: string | null;
+    }
+) => {
+    ioInstance?.to(`qr_attempt:${attemptId}`).emit('qr:status', payload);
+};
+
+export const emitQrExamEnded = (examId: string) => {
+    ioInstance?.to(`qr_exam:${examId}`).emit('qr:exam_ended', { examId });
+};
+
+export const emitQrStatusToMonitor = (
+    examId: string,
+    payload: {
+        attemptId: string;
+        verificationStatus: string;
+        name?: string;
+        rollNumber?: string;
+    }
+) => {
+    ioInstance?.to(`monitor:${examId}`).emit('student_qr_update', payload);
+};
+
+export const isAttemptQrSocketConnected = (attemptId: string): boolean => {
+    const room = ioInstance?.sockets?.adapter?.rooms?.get(`qr_attempt:${attemptId}`);
+    return Boolean(room && room.size > 0);
+};
+
 export const setupSocketHandlers = (io: Server) => {
+    ioInstance = io;
     io.on('connection', (socket: Socket) => {
         console.log(`Client connected: ${socket.id}`);
 
@@ -47,9 +85,16 @@ export const setupSocketHandlers = (io: Server) => {
             }
 
             // Always sync latest attempts and answers from DB
-            const { data: attempts, error: attError } = await supabase.from('student_attempts')
-                .select('id, student_name, roll_number, socket_id, join_time, created_at, status, submit_reason')
+            let { data: attempts, error: attError } = await supabase.from('student_attempts')
+                .select('id, student_name, roll_number, socket_id, join_time, created_at, status, submit_reason, verification_status')
                 .eq('exam_id', payload.examId);
+            if (attError && attError.code === '42703') {
+                const retry = await supabase.from('student_attempts')
+                    .select('id, student_name, roll_number, socket_id, join_time, created_at, status, submit_reason')
+                    .eq('exam_id', payload.examId);
+                attempts = retry.data as any;
+                attError = retry.error;
+            }
                 
             if (attError) {
                 console.error('Error fetching student attempts for live monitor:', attError);
@@ -86,6 +131,7 @@ export const setupSocketHandlers = (io: Server) => {
                         socketId: memStudent?.socketId || a.socket_id,
                         joinedAt: a.join_time || a.created_at,
                         status: memStudent?.status || a.status,
+                        verificationStatus: memStudent?.verificationStatus || (a as any).verification_status || 'NOT_REQUIRED',
                         answered: Math.max(answerCounts[a.id] || 0, memStudent?.answered || 0),
                         reasonLabel: label
                     });
@@ -158,8 +204,9 @@ export const setupSocketHandlers = (io: Server) => {
             // Update DB
             await supabase.from('exams').update({ status: 'ENDED' }).eq('id', examId);
 
-            // Notify all students in room to auto-submit
+            // Notify all students in room to auto-submit & notify any QR-waiting students
             io.to(`exam:${examId}`).emit('force_submit');
+            emitQrExamEnded(examId);
 
             // Clean up live map
             liveExams.delete(examId);
@@ -199,6 +246,7 @@ export const setupSocketHandlers = (io: Server) => {
                 .from('student_attempts')
                 .update({
                     status: 'WAITING',
+                    start_time: null,
                     assigned_question_ids: null,
                     assigned_option_orders: null,
                 })
@@ -206,7 +254,7 @@ export const setupSocketHandlers = (io: Server) => {
             if (restartErr && restartErr.code === '42703') {
                 await supabase
                     .from('student_attempts')
-                    .update({ status: 'WAITING', assigned_question_ids: null })
+                    .update({ status: 'WAITING', start_time: null, assigned_question_ids: null })
                     .eq('id', payload.attemptId);
             }
             await supabase.from('student_answers').delete().eq('attempt_id', payload.attemptId);
@@ -225,6 +273,59 @@ export const setupSocketHandlers = (io: Server) => {
             io.to(`exam:${payload.examId}`).emit('announcement', payload.message);
         });
 
+        // ─── STUDENT QR VERIFICATION SUBSCRIPTION ──────────────────────────
+        socket.on('qr:subscribe', async (payload: { attemptId: string; examId: string; verificationId: string; subscribeSig: string }) => {
+            try {
+                if (!payload?.attemptId || !payload?.verificationId || !verifySubscribeSignature(payload.attemptId, payload.verificationId, payload.subscribeSig)) {
+                    socket.emit('qr:auth_error', { error: 'Unauthorized QR subscription.' });
+                    return;
+                }
+
+                socket.join(`qr_attempt:${payload.attemptId}`);
+                if (payload.examId) {
+                    socket.join(`qr_exam:${payload.examId}`);
+                }
+
+                const [{ data: qrRow }, { data: examRow }] = await Promise.all([
+                    supabase
+                        .from('qr_verifications')
+                        .select('id, status, expires_at, scanned_at, decided_at')
+                        .eq('id', payload.verificationId)
+                        .eq('attempt_id', payload.attemptId)
+                        .maybeSingle(),
+                    payload.examId
+                        ? supabase.from('exams').select('status').eq('id', payload.examId).maybeSingle()
+                        : Promise.resolve({ data: null }),
+                ]);
+
+                if (examRow?.status === 'ENDED') {
+                    socket.emit('qr:exam_ended', { examId: payload.examId });
+                    return;
+                }
+
+                if (qrRow) {
+                    let status = qrRow.status;
+                    if ((status === 'PENDING' || status === 'SCANNED') && new Date(qrRow.expires_at).getTime() <= Date.now()) {
+                        status = 'EXPIRED';
+                        await supabase
+                            .from('qr_verifications')
+                            .update({ status: 'EXPIRED', updated_at: new Date().toISOString() })
+                            .eq('id', qrRow.id)
+                            .in('status', ['PENDING', 'SCANNED']);
+                    }
+                    socket.emit('qr:status', {
+                        attemptId: payload.attemptId,
+                        verificationId: qrRow.id,
+                        status,
+                        scannedAt: qrRow.scanned_at,
+                        decidedAt: qrRow.decided_at,
+                    });
+                }
+            } catch (err) {
+                console.error('[SOCKET_QR_SUBSCRIBE] Error:', err);
+            }
+        });
+
         // ─── STUDENT ─────────────────────────────────────────────────────────
         socket.on('join_exam', async (payload: { examId: string; attemptId: string; name: string; rollNumber: string; appVersion?: string }) => {
             const versionCheck = validateAppVersion(payload?.appVersion);
@@ -235,6 +336,25 @@ export const setupSocketHandlers = (io: Server) => {
                 });
                 socket.disconnect(true);
                 return;
+            }
+
+            // Defense-in-depth: block unapproved socket joins if QR verification is enabled
+            const { data: examCheck } = await supabase
+                .from('exams')
+                .select('qr_verification_enabled')
+                .eq('id', payload.examId)
+                .maybeSingle();
+            if (examCheck?.qr_verification_enabled) {
+                const { data: attCheck } = await supabase
+                    .from('student_attempts')
+                    .select('verification_status')
+                    .eq('id', payload.attemptId)
+                    .maybeSingle();
+                if (!attCheck || attCheck.verification_status !== 'APPROVED') {
+                    socket.emit('end_student');
+                    socket.disconnect(true);
+                    return;
+                }
             }
 
             socket.join(`exam:${payload.examId}`);

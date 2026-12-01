@@ -23,13 +23,38 @@ const isExamCodeUnique = async (code: string, excludeId?: string) => {
     return !data || data.length === 0;
 };
 
+const OPTIONAL_EXAM_COLUMNS = [
+    'qr_verification_enabled',
+    'option_randomization_enabled',
+    'lock_question_navigation',
+];
+
+const stripMissingExamColumn = (payload: Record<string, any>, error: any): boolean => {
+    if (!error || error.code !== '42703') return false;
+    for (const col of OPTIONAL_EXAM_COLUMNS) {
+        if (col in payload && error.message?.includes(col)) {
+            console.warn(`[DB] ${col} column not found on exams table, retrying without it`);
+            delete payload[col];
+            return true;
+        }
+    }
+    let strippedAny = false;
+    for (const col of OPTIONAL_EXAM_COLUMNS) {
+        if (col in payload) {
+            delete payload[col];
+            strippedAny = true;
+        }
+    }
+    return strippedAny;
+};
+
 export const createExam = async (req: Request, res: Response) => {
     try {
         const {
             title, description, exam_code, duration_minutes,
             cooldown_minutes, total_questions_pool, questions_to_display,
             randomization_enabled, option_randomization_enabled,
-            show_results_to_students, lock_question_navigation
+            qr_verification_enabled, show_results_to_students, lock_question_navigation
         } = req.body;
 
         // Basic validation
@@ -59,6 +84,7 @@ export const createExam = async (req: Request, res: Response) => {
             total_questions_pool: pool,
             randomization_enabled: randomization_enabled !== undefined ? randomization_enabled : true,
             option_randomization_enabled: option_randomization_enabled !== undefined ? Boolean(option_randomization_enabled) : true,
+            qr_verification_enabled: qr_verification_enabled !== undefined ? Boolean(qr_verification_enabled) : false,
             show_results_to_students: show_results_to_students !== undefined ? show_results_to_students : false,
             lock_question_navigation: lock_question_navigation !== undefined ? Boolean(lock_question_navigation) : false,
             created_by: (req as any).user?.id || null,
@@ -71,23 +97,7 @@ export const createExam = async (req: Request, res: Response) => {
 
         let { data, error } = await supabase.from('exams').insert([insertPayload]).select().single();
 
-        // Graceful fallback if optional columns (lock_question_navigation / option_randomization_enabled) are not yet migrated
-        while (error && error.code === '42703') {
-            let stripped = false;
-            if ('option_randomization_enabled' in insertPayload && error.message?.includes('option_randomization_enabled')) {
-                console.warn('[DB] option_randomization_enabled column not found on exams table, retrying insert without it');
-                delete insertPayload.option_randomization_enabled;
-                stripped = true;
-            } else if ('lock_question_navigation' in insertPayload && error.message?.includes('lock_question_navigation')) {
-                console.warn('[DB] lock_question_navigation column not found on exams table, retrying insert without it');
-                delete insertPayload.lock_question_navigation;
-                stripped = true;
-            } else if ('option_randomization_enabled' in insertPayload || 'lock_question_navigation' in insertPayload) {
-                delete insertPayload.option_randomization_enabled;
-                delete insertPayload.lock_question_navigation;
-                stripped = true;
-            }
-            if (!stripped) break;
+        while (stripMissingExamColumn(insertPayload, error)) {
             const retry = await supabase.from('exams').insert([insertPayload]).select().single();
             data = retry.data;
             error = retry.error;
@@ -273,24 +283,8 @@ export const updateExam = async (req: Request, res: Response) => {
         const { id } = req.params;
         const updates = { ...req.body };
         let { data, error } = await supabase.from('exams').update(updates).eq('id', id).select().single();
-        
-        // Graceful fallback if optional columns (lock_question_navigation / option_randomization_enabled) are not yet migrated
-        while (error && error.code === '42703') {
-            let stripped = false;
-            if ('option_randomization_enabled' in updates && error.message?.includes('option_randomization_enabled')) {
-                console.warn('[DB] option_randomization_enabled column not found on exams table, retrying update without it');
-                delete updates.option_randomization_enabled;
-                stripped = true;
-            } else if ('lock_question_navigation' in updates && error.message?.includes('lock_question_navigation')) {
-                console.warn('[DB] lock_question_navigation column not found on exams table, retrying update without it');
-                delete updates.lock_question_navigation;
-                stripped = true;
-            } else if ('option_randomization_enabled' in updates || 'lock_question_navigation' in updates) {
-                delete updates.option_randomization_enabled;
-                delete updates.lock_question_navigation;
-                stripped = true;
-            }
-            if (!stripped) break;
+
+        while (stripMissingExamColumn(updates, error)) {
             const retry = await supabase.from('exams').update(updates).eq('id', id).select().single();
             data = retry.data;
             error = retry.error;
@@ -423,21 +417,39 @@ export const getAllResults = async (req: Request, res: Response) => {
 export const getLiveMonitoring = async (req: Request, res: Response) => {
     try {
         const id = String(req.params.id);
-        const { data: dbExam, error: examErr } = await supabase
+        let { data: dbExam, error: examErr } = await supabase
             .from('exams')
-            .select('id, title, exam_code, start_time, duration_minutes, status')
+            .select('id, title, exam_code, start_time, duration_minutes, status, qr_verification_enabled')
             .eq('id', id)
             .single();
+        if (examErr && examErr.code === '42703') {
+            const retry = await supabase
+                .from('exams')
+                .select('id, title, exam_code, start_time, duration_minutes, status')
+                .eq('id', id)
+                .single();
+            dbExam = retry.data as any;
+            examErr = retry.error;
+        }
 
         if (examErr || !dbExam) {
             return res.status(404).json({ error: 'Exam not found' });
         }
 
-        const { data: attempts, error: attErr } = await supabase
+        let { data: attempts, error: attErr } = await supabase
             .from('student_attempts')
-            .select('id, student_name, roll_number, socket_id, join_time, created_at, status, submit_reason')
+            .select('id, student_name, roll_number, socket_id, join_time, created_at, status, submit_reason, verification_status')
             .eq('exam_id', id)
             .order('created_at', { ascending: true });
+        if (attErr && attErr.code === '42703') {
+            const retry = await supabase
+                .from('student_attempts')
+                .select('id, student_name, roll_number, socket_id, join_time, created_at, status, submit_reason')
+                .eq('exam_id', id)
+                .order('created_at', { ascending: true });
+            attempts = retry.data as any;
+            attErr = retry.error;
+        }
 
         if (attErr) throw attErr;
 
@@ -473,6 +485,7 @@ export const getLiveMonitoring = async (req: Request, res: Response) => {
                 socketId: memStudent?.socketId || a.socket_id,
                 joinedAt: a.join_time || a.created_at,
                 status: memStudent?.status || a.status,
+                verificationStatus: memStudent?.verificationStatus || (a as any).verification_status || 'NOT_REQUIRED',
                 answered: Math.max(answerCounts[a.id] || 0, memStudent?.answered || 0),
                 reasonLabel: label
             };
@@ -483,6 +496,7 @@ export const getLiveMonitoring = async (req: Request, res: Response) => {
             examCode: dbExam.exam_code,
             startedAt: dbExam.start_time,
             status: dbExam.status,
+            qrVerificationEnabled: Boolean((dbExam as any).qr_verification_enabled),
             students
         });
     } catch (err) {
@@ -608,11 +622,20 @@ export const deleteSingleQuestion = async (req: Request, res: Response) => {
 export const validateExam = async (req: Request, res: Response) => {
     try {
         const examCode = String(req.params.examCode).replace(/\s+/g, '').trim();
-        const { data: exam, error } = await supabase
+        let { data: exam, error } = await supabase
             .from('exams')
-            .select('id, title, exam_code, duration_minutes, status')
+            .select('id, title, exam_code, duration_minutes, status, qr_verification_enabled')
             .eq('exam_code', examCode)
             .single();
+        if (error && error.code === '42703') {
+            const retry = await supabase
+                .from('exams')
+                .select('id, title, exam_code, duration_minutes, status')
+                .eq('exam_code', examCode)
+                .single();
+            exam = retry.data as any;
+            error = retry.error;
+        }
 
         if (error || !exam) {
             return res.status(404).json({ error: 'Exam not found. Please check the exam code.' });
@@ -632,6 +655,7 @@ export const validateExam = async (req: Request, res: Response) => {
             title: exam.title,
             exam_code: exam.exam_code,
             duration_minutes: exam.duration_minutes,
+            qr_verification_enabled: Boolean((exam as any).qr_verification_enabled),
         });
     } catch (err) {
         console.error('Validate exam error:', err);
@@ -873,12 +897,25 @@ export const joinExam = async (req: Request, res: Response) => {
             if (rawAssignedIds.length > 0) {
                 assignedQuestionIds = rawAssignedIds;
             } else {
-                // Legacy row with null/empty assigned_question_ids — initialize once
+                // First Start Exam after QR verification OR admin restart — initialize randomized questions once
+                let existingQuestionOrders: string[][] = [];
+                if (randomizeQuestions) {
+                    const { data: priorAttempts } = await supabase
+                        .from('student_attempts')
+                        .select('assigned_question_ids')
+                        .eq('exam_id', exam.id);
+                    if (priorAttempts) {
+                        existingQuestionOrders = priorAttempts
+                            .map((a: any) => a.assigned_question_ids)
+                            .filter((ids: any) => Array.isArray(ids) && ids.length > 0);
+                    }
+                }
                 const init = assignQuestionsForAttempt({
                     allQuestions,
                     questionsToDisplay: exam.questions_to_display,
                     randomizeQuestions,
                     randomizeOptions,
+                    existingQuestionOrders,
                 });
                 assignedQuestionIds = init.assignedQuestionIds;
                 updatePayload.assigned_question_ids = assignedQuestionIds;
@@ -922,6 +959,30 @@ export const joinExam = async (req: Request, res: Response) => {
             .eq('exam_id', exam.id)
             .eq('roll_number', roll_number.trim())
             .single();
+
+        // Server-enforced QR verification gate when enabled on this exam
+        if (exam.qr_verification_enabled) {
+            if (!existingAttempt) {
+                return res.status(403).json({
+                    error: 'QR verification is required before starting this examination.',
+                    qr_verification_required: true,
+                    verification_status: 'PENDING',
+                });
+            }
+            if (existingAttempt.verification_status !== 'APPROVED') {
+                const verStatus = existingAttempt.verification_status || 'PENDING';
+                const msg = verStatus === 'REJECTED'
+                    ? 'Your QR verification was rejected by the invigilator. Contact your invigilator or administrator.'
+                    : verStatus === 'EXPIRED'
+                        ? 'Your QR verification has expired. Contact your invigilator or administrator.'
+                        : 'Invigilator approval is required before starting this examination.';
+                return res.status(403).json({
+                    error: msg,
+                    qr_verification_required: true,
+                    verification_status: verStatus,
+                });
+            }
+        }
 
         if (existingAttempt) {
             const blocked = await loadExistingAttempt(existingAttempt);

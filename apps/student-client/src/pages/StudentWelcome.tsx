@@ -1,11 +1,14 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { io, Socket } from 'socket.io-client';
+import QRCode from 'qrcode';
 import {
     ShieldAlert, Loader2, XCircle, CheckCircle2,
     RefreshCw, LogOut, ChevronRight, Hash, User,
-    Building, FileText, Monitor, CheckCircle, AlertTriangle
+    Building, FileText, Monitor, AlertTriangle, QrCode, WifiOff
 } from 'lucide-react';
 
+const SOCKET_URL = (import.meta as any).env?.VITE_SOCKET_URL || 'https://ew-exam-portal-backend.onrender.com';
 const API_BASE = ((import.meta as any).env?.VITE_API_URL || 'https://ew-exam-portal-backend.onrender.com') + '/api';
 
 const FORBIDDEN_LABELS: Record<string, string> = {
@@ -29,13 +32,26 @@ const FORBIDDEN_LABELS: Record<string, string> = {
     teamviewer_service: 'TeamViewer Service',
 };
 
-type Screen = 'scan' | 'blocked' | 'scan_error' | 'code' | 'instructions' | 'details' | 'joining' | 'version_error';
+type Screen = 'scan' | 'blocked' | 'scan_error' | 'code' | 'instructions' | 'details' | 'qr_waiting' | 'joining' | 'version_error';
+
+type QrVerificationStatus = 'PENDING' | 'SCANNED' | 'APPROVED' | 'REJECTED' | 'EXPIRED';
 
 interface ExamInfo {
     id: string;
     title: string;
     exam_code: string;
     duration_minutes: number;
+    qr_verification_enabled?: boolean;
+}
+
+interface QrSessionState {
+    attemptId: string;
+    verificationId: string;
+    verificationStatus: QrVerificationStatus;
+    qrToken: string | null;
+    subscribeSig: string;
+    qrDataUrl: string | null;
+    examEnded?: boolean;
 }
 
 export default function StudentWelcome() {
@@ -62,6 +78,10 @@ export default function StudentWelcome() {
 
     const [error, setError] = useState('');
     const [online, setOnline] = useState(navigator.onLine);
+    const [qrState, setQrState] = useState<QrSessionState | null>(null);
+    const [qrSocketConnected, setQrSocketConnected] = useState(true);
+    const [startingVerifiedExam, setStartingVerifiedExam] = useState(false);
+    const qrSocketRef = useRef<Socket | null>(null);
 
     useEffect(() => {
         const up = () => setOnline(true);
@@ -137,18 +157,7 @@ export default function StudentWelcome() {
         }
     };
 
-    const handleDetailsSubmit = async (e: React.FormEvent) => {
-        e.preventDefault();
-        setError('');
-        if (!name.trim() || !registerNumber.trim() || !department.trim()) {
-            setError('Please fill in all fields.');
-            return;
-        }
-        if (!/^[a-zA-Z0-9]+$/.test(registerNumber.trim())) {
-            setError('Register Number must be alphanumeric.');
-            return;
-        }
-
+    const executeJoinExam = useCallback(async () => {
         setScreen('joining');
         try {
             const res = await fetch(`${API_BASE}/exams/join`, {
@@ -173,7 +182,7 @@ export default function StudentWelcome() {
                     return;
                 }
                 setError(data.error || 'Failed to join exam.');
-                setScreen('details');
+                setScreen(qrState ? 'qr_waiting' : 'details');
                 return;
             }
             sessionStorage.setItem('examSession', JSON.stringify({
@@ -190,9 +199,199 @@ export default function StudentWelcome() {
             navigate('/exam');
         } catch {
             setError('Cannot connect to server.');
+            setScreen(qrState ? 'qr_waiting' : 'details');
+        }
+    }, [examCode, name, registerNumber, department, clientAppVersion, navigate, qrState]);
+
+    const handleDetailsSubmit = async (e: React.FormEvent) => {
+        e.preventDefault();
+        setError('');
+        if (!name.trim() || !registerNumber.trim() || !department.trim()) {
+            setError('Please fill in all fields.');
+            return;
+        }
+        if (!/^[a-zA-Z0-9]+$/.test(registerNumber.trim())) {
+            setError('Register Number must be alphanumeric.');
+            return;
+        }
+
+        if (!examInfo?.qr_verification_enabled) {
+            await executeJoinExam();
+            return;
+        }
+
+        setScreen('joining');
+        try {
+            const res = await fetch(`${API_BASE}/exams/qr-request`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    exam_code: examCode.toUpperCase().trim(),
+                    student_name: name.trim(),
+                    roll_number: registerNumber.trim(),
+                    department: department.trim(),
+                    app_version: clientAppVersion,
+                }),
+            });
+            const data = await res.json();
+            if (!res.ok) {
+                if (data.error === 'Application Update Required' || data.required_version) {
+                    setVersionDetails({
+                        requiredVersion: data.required_version || '1.2',
+                        installedVersion: data.installed_version || clientAppVersion || 'Unknown',
+                    });
+                    setScreen('version_error');
+                    return;
+                }
+                setError(data.error || 'Failed to request QR verification.');
+                setScreen('details');
+                return;
+            }
+
+            if (!data.qrRequired || data.alreadyStarted) {
+                await executeJoinExam();
+                return;
+            }
+
+            let qrDataUrl: string | null = null;
+            if (data.qrToken) {
+                qrDataUrl = await QRCode.toDataURL(data.qrToken, {
+                    width: 240,
+                    margin: 1,
+                    color: { dark: '#0f172a', light: '#ffffff' },
+                });
+            }
+
+            setQrState({
+                attemptId: data.attemptId,
+                verificationId: data.verificationId,
+                verificationStatus: data.verificationStatus || 'PENDING',
+                qrToken: data.qrToken || null,
+                subscribeSig: data.subscribeSig,
+                qrDataUrl,
+                examEnded: false,
+            });
+            setScreen('qr_waiting');
+        } catch {
+            setError('Cannot connect to server.');
             setScreen('details');
         }
     };
+
+    const handleStartVerifiedExam = async () => {
+        if (!qrState || qrState.verificationStatus !== 'APPROVED' || qrState.examEnded || startingVerifiedExam) return;
+        setStartingVerifiedExam(true);
+        setError('');
+        try {
+            await executeJoinExam();
+        } finally {
+            setStartingVerifiedExam(false);
+        }
+    };
+
+    // Socket.IO targeted subscription for QR verification waiting screen + low-frequency disconnected fallback
+    useEffect(() => {
+        if (screen !== 'qr_waiting' || !qrState?.attemptId || !qrState?.verificationId || !examInfo?.id) {
+            return;
+        }
+
+        const socket = io(SOCKET_URL, { transports: ['polling', 'websocket'] });
+        qrSocketRef.current = socket;
+
+        const subscribePayload = {
+            attemptId: qrState.attemptId,
+            examId: examInfo.id,
+            verificationId: qrState.verificationId,
+            subscribeSig: qrState.subscribeSig,
+        };
+
+        const onConnect = () => {
+            setQrSocketConnected(true);
+            socket.emit('qr:subscribe', subscribePayload);
+        };
+
+        const onDisconnect = () => {
+            setQrSocketConnected(false);
+        };
+
+        const onQrStatus = (payload: { status: QrVerificationStatus }) => {
+            if (!payload?.status) return;
+            setQrState(prev => prev ? { ...prev, verificationStatus: payload.status } : prev);
+        };
+
+        const onExamEnded = () => {
+            setQrState(prev => prev ? { ...prev, examEnded: true } : prev);
+        };
+
+        socket.on('connect', onConnect);
+        socket.on('disconnect', onDisconnect);
+        socket.on('qr:status', onQrStatus);
+        socket.on('qr:exam_ended', onExamEnded);
+
+        if (socket.connected) {
+            onConnect();
+        }
+
+        return () => {
+            socket.off('connect', onConnect);
+            socket.off('disconnect', onDisconnect);
+            socket.off('qr:status', onQrStatus);
+            socket.off('qr:exam_ended', onExamEnded);
+            socket.disconnect();
+            qrSocketRef.current = null;
+        };
+    }, [screen, qrState?.attemptId, qrState?.verificationId, qrState?.subscribeSig, examInfo?.id]);
+
+    // Low-frequency exponential backoff fallback ONLY when Socket.IO is disconnected and not terminal
+    useEffect(() => {
+        if (
+            screen !== 'qr_waiting' ||
+            qrSocketConnected ||
+            !qrState?.attemptId ||
+            !qrState?.verificationId ||
+            qrState.examEnded ||
+            qrState.verificationStatus === 'APPROVED' ||
+            qrState.verificationStatus === 'REJECTED'
+        ) {
+            return;
+        }
+
+        let cancelled = false;
+        let delayMs = 8000;
+        let timerId: ReturnType<typeof setTimeout> | null = null;
+
+        const checkFallback = async () => {
+            if (cancelled) return;
+            try {
+                const url = `${API_BASE}/exams/qr-status/${encodeURIComponent(qrState.attemptId)}?verificationId=${encodeURIComponent(qrState.verificationId)}&sig=${encodeURIComponent(qrState.subscribeSig)}`;
+                const res = await fetch(url);
+                if (res.ok) {
+                    const data = await res.json();
+                    if (!cancelled) {
+                        if (data.examStatus === 'ENDED') {
+                            setQrState(prev => prev ? { ...prev, examEnded: true } : prev);
+                            return;
+                        }
+                        if (data.status) {
+                            setQrState(prev => prev ? { ...prev, verificationStatus: data.status } : prev);
+                        }
+                    }
+                }
+            } catch {
+                // Keep quiet backoff while disconnected
+            }
+            if (!cancelled) {
+                delayMs = Math.min(Math.round(delayMs * 1.5), 30000);
+                timerId = setTimeout(checkFallback, delayMs);
+            }
+        };
+
+        timerId = setTimeout(checkFallback, delayMs);
+        return () => {
+            cancelled = true;
+            if (timerId) clearTimeout(timerId);
+        };
+    }, [screen, qrSocketConnected, qrState?.attemptId, qrState?.verificationId, qrState?.subscribeSig, qrState?.verificationStatus, qrState?.examEnded]);
 
     // ─── Render Helpers ───────────────────────────────────────────────
 
@@ -483,9 +682,139 @@ export default function StudentWelcome() {
                     </div>
                     
                     <button type="submit" className="w-full bg-blue-600 hover:bg-blue-700 text-white font-semibold py-3.5 rounded-xl transition-colors flex items-center justify-center gap-2 mt-2">
-                        Start Examination <ChevronRight size={18} />
+                        {examInfo?.qr_verification_enabled ? 'Continue to QR Verification' : 'Start Examination'} <ChevronRight size={18} />
                     </button>
                 </form>
+            </div>
+        );
+    } else if (screen === 'qr_waiting' && qrState) {
+        const isDisconnected = !online || !qrSocketConnected;
+        const st = qrState.verificationStatus;
+
+        let statusText = 'Waiting for verification';
+        let statusTone = 'bg-slate-100 text-slate-700 border-slate-200';
+        if (qrState.examEnded) {
+            statusText = 'Exam no longer available';
+            statusTone = 'bg-red-50 text-red-700 border-red-200';
+        } else if (st === 'APPROVED') {
+            statusText = 'Approved – you may start the examination';
+            statusTone = 'bg-emerald-50 text-emerald-700 border-emerald-200';
+        } else if (st === 'REJECTED') {
+            statusText = 'Rejected – contact your invigilator';
+            statusTone = 'bg-red-50 text-red-700 border-red-200';
+        } else if (st === 'EXPIRED') {
+            statusText = 'Verification expired – request assistance';
+            statusTone = 'bg-amber-50 text-amber-800 border-amber-200';
+        } else if (isDisconnected) {
+            statusText = 'Connection lost – reconnecting';
+            statusTone = 'bg-amber-50 text-amber-800 border-amber-200';
+        } else if (st === 'SCANNED') {
+            statusText = 'QR code scanned – awaiting invigilator action';
+            statusTone = 'bg-blue-50 text-blue-700 border-blue-200';
+        }
+
+        const canStartExam = st === 'APPROVED' && !qrState.examEnded && !startingVerifiedExam;
+
+        content = (
+            <div className="w-[460px] max-w-full bg-white border border-slate-200 rounded-2xl shadow-sm p-8 flex flex-col items-center text-center">
+                <div className="w-11 h-11 bg-slate-100 rounded-xl flex items-center justify-center mb-4 text-slate-700">
+                    <QrCode size={22} />
+                </div>
+                <h1 className="text-xl font-bold text-slate-900 mb-1">Waiting for Invigilator Verification</h1>
+                <p className="text-slate-500 text-xs mb-6 leading-relaxed">
+                    Please show this QR code to your examination invigilator. You can start your examination after your identity is approved.
+                </p>
+
+                {error && (
+                    <div className="w-full flex items-center gap-2.5 bg-red-50 border border-red-200 p-3 rounded-xl mb-5 text-left">
+                        <XCircle className="text-red-600 shrink-0" size={18} />
+                        <p className="text-red-800 text-xs font-medium">{error}</p>
+                    </div>
+                )}
+
+                {/* QR Frame or Terminal Decision Badge */}
+                {!qrState.examEnded && (st === 'PENDING' || st === 'SCANNED') && qrState.qrDataUrl ? (
+                    <div className="p-3 bg-white border-2 border-slate-200 rounded-2xl shadow-xs mb-5">
+                        <img
+                            src={qrState.qrDataUrl}
+                            alt="Student Verification QR Code"
+                            className="w-48 h-48 object-contain"
+                        />
+                    </div>
+                ) : (
+                    <div className={`w-48 h-48 rounded-2xl border flex flex-col items-center justify-center p-4 mb-5 ${
+                        st === 'APPROVED' && !qrState.examEnded
+                            ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                            : 'bg-red-50 border-red-200 text-red-700'
+                    }`}>
+                        {st === 'APPROVED' && !qrState.examEnded ? (
+                            <>
+                                <CheckCircle2 size={44} className="mb-2 text-emerald-600" />
+                                <span className="text-sm font-bold">Identity Approved</span>
+                            </>
+                        ) : (
+                            <>
+                                <XCircle size={44} className="mb-2 text-red-600" />
+                                <span className="text-sm font-bold">
+                                    {qrState.examEnded ? 'Exam Ended' : st === 'REJECTED' ? 'Entry Rejected' : 'QR Expired'}
+                                </span>
+                            </>
+                        )}
+                    </div>
+                )}
+
+                {/* Student & Exam Metadata */}
+                <div className="w-full bg-slate-50 border border-slate-200 rounded-xl p-4 mb-4 text-left text-xs space-y-2">
+                    <div className="flex justify-between gap-3">
+                        <span className="text-slate-500">Student Name</span>
+                        <span className="font-semibold text-slate-900 text-right">{name.trim()}</span>
+                    </div>
+                    <div className="flex justify-between gap-3">
+                        <span className="text-slate-500">Roll Number</span>
+                        <span className="font-mono font-bold text-slate-900">{registerNumber.trim()}</span>
+                    </div>
+                    <div className="flex justify-between gap-3">
+                        <span className="text-slate-500">Exam</span>
+                        <span className="font-semibold text-slate-800 text-right">{examInfo?.title}</span>
+                    </div>
+                    <div className="flex justify-between gap-3">
+                        <span className="text-slate-500">Exam Code</span>
+                        <span className="font-mono font-semibold text-slate-800">{examInfo?.exam_code}</span>
+                    </div>
+                </div>
+
+                {/* Live Status Pill */}
+                <div className={`w-full px-3.5 py-2.5 rounded-xl border text-xs font-semibold mb-5 flex items-center justify-center gap-2 ${statusTone}`}>
+                    {isDisconnected && !qrState.examEnded && st !== 'APPROVED' && st !== 'REJECTED' ? <WifiOff size={14} /> : null}
+                    <span>Status: {statusText}</span>
+                </div>
+
+                <button
+                    type="button"
+                    disabled={!canStartExam}
+                    onClick={handleStartVerifiedExam}
+                    className={`w-full py-3.5 rounded-xl font-semibold text-sm transition-colors flex items-center justify-center gap-2 ${
+                        canStartExam
+                            ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm cursor-pointer'
+                            : 'bg-slate-200 text-slate-500 cursor-not-allowed'
+                    }`}
+                >
+                    {startingVerifiedExam ? <Loader2 size={18} className="animate-spin" /> : null}
+                    {startingVerifiedExam ? 'Starting Exam...' : 'Start Exam'}
+                    {!startingVerifiedExam && <ChevronRight size={18} />}
+                </button>
+
+                <button
+                    type="button"
+                    onClick={() => {
+                        setQrState(null);
+                        setError('');
+                        setScreen('details');
+                    }}
+                    className="w-full mt-3 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-semibold text-xs transition-colors"
+                >
+                    Back to Details
+                </button>
             </div>
         );
     }

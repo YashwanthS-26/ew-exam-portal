@@ -20,7 +20,8 @@ import {
     FileText,
     List,
     Eye,
-    Lock
+    Lock,
+    QrCode
 } from 'lucide-react';
 
 interface Exam {
@@ -34,6 +35,7 @@ interface Exam {
     status: 'DRAFT' | 'PUBLISHED' | 'ACTIVE' | 'ENDED';
     show_results_to_students: boolean;
     lock_question_navigation?: boolean;
+    qr_verification_enabled?: boolean;
 }
 
 export default function ExamManagement() {
@@ -205,6 +207,11 @@ export default function ExamManagement() {
                                                     {exam.lock_question_navigation && (
                                                         <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-700 bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200" title="Question navigation locked (sequential only)">
                                                             <Lock size={10} /> Locked Nav
+                                                        </span>
+                                                    )}
+                                                    {exam.qr_verification_enabled && (
+                                                        <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded border border-blue-200" title="Invigilator QR verification required">
+                                                            <QrCode size={10} /> QR Verify
                                                         </span>
                                                     )}
                                                 </div>

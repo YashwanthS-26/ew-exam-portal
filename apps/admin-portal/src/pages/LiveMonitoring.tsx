@@ -19,7 +19,8 @@ import {
     Users, 
     Activity, 
     WifiOff, 
-    AlertTriangle 
+    AlertTriangle,
+    QrCode
 } from 'lucide-react';
 
 interface Student {
@@ -29,6 +30,7 @@ interface Student {
     socketId: string;
     joinedAt: string;
     status: 'WAITING' | 'IN_PROGRESS' | 'SUBMITTED' | 'DISCONNECTED' | 'ENDED_BY_ADMIN';
+    verificationStatus?: 'NOT_REQUIRED' | 'PENDING' | 'SCANNED' | 'APPROVED' | 'REJECTED' | 'EXPIRED';
     answered: number;
     reasonLabel?: string;
 }
@@ -166,12 +168,35 @@ export default function LiveMonitoring() {
 
         socket.on('exam:started', () => setExamStarted(true));
 
+        socket.on('student_qr_update', (update: { attemptId: string; verificationStatus: any; name?: string; rollNumber?: string }) => {
+            setStudents(prev => {
+                const exists = prev.find(s => s.attemptId === update.attemptId);
+                if (exists) {
+                    return prev.map(s => s.attemptId === update.attemptId ? { ...s, verificationStatus: update.verificationStatus } : s);
+                }
+                if (update.name && update.rollNumber) {
+                    return [...prev, {
+                        attemptId: update.attemptId,
+                        name: update.name,
+                        rollNumber: update.rollNumber,
+                        socketId: '',
+                        joinedAt: new Date().toISOString(),
+                        status: 'WAITING',
+                        verificationStatus: update.verificationStatus,
+                        answered: 0,
+                    }];
+                }
+                return prev;
+            });
+        });
+
         return () => {
             socket.off('exam_live_snapshot');
             socket.off('student_joined');
             socket.off('student_update');
             socket.off('student_progress');
             socket.off('exam:started');
+            socket.off('student_qr_update');
             socketService.setMonitorExamId(null);
         };
     }, [exam?.exam_code, id]);
@@ -240,6 +265,17 @@ export default function LiveMonitoring() {
         setResuming(false);
     };
 
+    const handleResetQr = async (student: Student) => {
+        if (!id || !window.confirm(`Reset QR verification for ${student.name} (${student.rollNumber}) so they can be re-scanned?`)) return;
+        try {
+            await api.post(`/exams/${id}/qr-reset`, { rollNumber: student.rollNumber });
+            toast.success(`QR verification reset to Pending for ${student.name}.`);
+            setStudents(prev => prev.map(s => s.attemptId === student.attemptId ? { ...s, verificationStatus: 'PENDING' } : s));
+        } catch (e: any) {
+            toast.error(e.response?.data?.error || 'Failed to reset QR verification');
+        }
+    };
+
     const sendAnnouncement = () => {
         if (!announcement.trim() || !id) return;
         const socket = socketService.getSocket();
@@ -272,6 +308,19 @@ export default function LiveMonitoring() {
         return (
             <div className="flex flex-col gap-1 items-start">
                 <span className={`px-2 py-0.5 rounded-md text-[11px] font-semibold tracking-wide ${s.cls}`}>{s.label}</span>
+                {student.verificationStatus && student.verificationStatus !== 'NOT_REQUIRED' && (
+                    <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
+                        student.verificationStatus === 'APPROVED'
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                            : student.verificationStatus === 'REJECTED'
+                                ? 'bg-red-50 text-red-700 border-red-200'
+                                : student.verificationStatus === 'EXPIRED'
+                                    ? 'bg-slate-100 text-slate-600 border-slate-200'
+                                    : 'bg-blue-50 text-blue-700 border-blue-200'
+                    }`}>
+                        QR: {student.verificationStatus}
+                    </span>
+                )}
                 {student.reasonLabel && student.reasonLabel !== 'Normal' && (
                     <span className="text-[10px] text-orange-600 font-bold bg-orange-50 px-1.5 py-0.5 rounded-sm border border-orange-100">
                         ⚡ {student.reasonLabel}
@@ -548,6 +597,11 @@ export default function LiveMonitoring() {
                                                         {(student.status === 'SUBMITTED' || student.status === 'DISCONNECTED') && (
                                                             <button onClick={() => setResumeStudent(student)} title="Resume Session" className="p-1.5 rounded-md text-slate-400 hover:text-blue-600 hover:bg-blue-50 transition-colors">
                                                                 <Play size={18} />
+                                                            </button>
+                                                        )}
+                                                        {(student.verificationStatus === 'REJECTED' || student.verificationStatus === 'EXPIRED') && (
+                                                            <button onClick={() => handleResetQr(student)} title="Reset QR Verification" className="p-1.5 rounded-md text-slate-400 hover:text-blue-600 hover:bg-blue-50 transition-colors">
+                                                                <QrCode size={18} />
                                                             </button>
                                                         )}
                                                         <button onClick={() => setReattemptStudent(student)} title="Grant Re-attempt" className="p-1.5 rounded-md text-slate-400 hover:text-orange-600 hover:bg-orange-50 transition-colors">

@@ -4,6 +4,8 @@ export type ExamStatus = 'DRAFT' | 'PUBLISHED' | 'ENDED';
 
 export type AttemptStatus = 'WAITING' | 'ACTIVE' | 'SUBMITTED' | 'ENDED_BY_ADMIN' | 'DISCONNECTED' | 'AUTO_SUBMITTED';
 
+export type VerificationStatus = 'NOT_REQUIRED' | 'PENDING' | 'SCANNED' | 'APPROVED' | 'REJECTED' | 'EXPIRED';
+
 export interface User {
     id: string;
     email: string;
@@ -23,6 +25,7 @@ export interface Exam {
     questions_to_display: number;
     randomization_enabled: boolean;
     option_randomization_enabled?: boolean;
+    qr_verification_enabled?: boolean;
     show_results_to_students: boolean;
     lock_question_navigation?: boolean;
     status: ExamStatus;
@@ -55,6 +58,7 @@ export interface StudentAttempt {
     submission_time?: string;
     end_time?: string;
     status: AttemptStatus;
+    verification_status?: VerificationStatus;
     assigned_question_ids?: string[];
     assigned_option_orders?: Record<string, string[]>;
 }
