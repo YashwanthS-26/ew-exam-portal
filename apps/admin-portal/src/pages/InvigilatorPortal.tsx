@@ -53,12 +53,14 @@ export default function InvigilatorPortal() {
     const [codeLoading, setCodeLoading] = useState(false);
     const [codeError, setCodeError] = useState('');
 
-    // Camera / Scanner state
+    // Camera / Scanner refs & state
     const videoRef = useRef<HTMLVideoElement | null>(null);
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const streamRef = useRef<MediaStream | null>(null);
     const rafRef = useRef<number | null>(null);
     const scanBusyRef = useRef(false);
+    const cameraSessionRef = useRef(0);
+    const lastScanTickRef = useRef(0);
 
     const [cameraFacing, setCameraFacing] = useState<'environment' | 'user'>('environment');
     const [cameraDevices, setCameraDevices] = useState<MediaDeviceInfo[]>([]);
@@ -76,16 +78,24 @@ export default function InvigilatorPortal() {
     const [decisionNotice, setDecisionNotice] = useState('');
 
     const stopCamera = useCallback(() => {
+        cameraSessionRef.current += 1;
         if (rafRef.current !== null) {
             cancelAnimationFrame(rafRef.current);
             rafRef.current = null;
         }
         if (streamRef.current) {
-            streamRef.current.getTracks().forEach(track => track.stop());
+            streamRef.current.getTracks().forEach(track => {
+                try {
+                    track.stop();
+                } catch {}
+            });
             streamRef.current = null;
         }
         if (videoRef.current) {
-            videoRef.current.srcObject = null;
+            try {
+                videoRef.current.pause();
+                videoRef.current.srcObject = null;
+            } catch {}
         }
     }, []);
 
@@ -168,8 +178,28 @@ export default function InvigilatorPortal() {
         }
     }, [authorizedExam, invigilatorFetch, stopCamera]);
 
+    const acquireCameraStream = useCallback(async (): Promise<MediaStream> => {
+        const primaryConstraints: MediaStreamConstraints = selectedDeviceId
+            ? { video: { deviceId: { exact: selectedDeviceId } }, audio: false }
+            : { video: { facingMode: { ideal: cameraFacing } }, audio: false };
+
+        try {
+            return await navigator.mediaDevices.getUserMedia(primaryConstraints);
+        } catch (err: any) {
+            const errName = err?.name || '';
+            // Permission / hardware denied errors should not fall back silently
+            if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+                throw err;
+            }
+            // Retry with unconstrained camera (handles iOS/Android constraint quirks & single-webcam devices)
+            return await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+        }
+    }, [cameraFacing, selectedDeviceId]);
+
     const startCamera = useCallback(async () => {
         stopCamera();
+        const sessionId = ++cameraSessionRef.current;
+
         setCameraError('');
         setScanError('');
         setCameraStarting(true);
@@ -184,47 +214,73 @@ export default function InvigilatorPortal() {
 
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
             setCameraStarting(false);
-            setCameraError('Camera API is unavailable in this browser. Please use a modern mobile browser such as Chrome or Safari.');
+            setCameraError('Camera API is unavailable in this browser. Please open the link in Chrome or Safari.');
             return;
         }
 
         try {
-            const videoConstraint: MediaTrackConstraints = selectedDeviceId
-                ? { deviceId: { exact: selectedDeviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }
-                : { facingMode: { ideal: cameraFacing }, width: { ideal: 1280 }, height: { ideal: 720 } };
+            const stream = await acquireCameraStream();
 
-            const stream = await navigator.mediaDevices.getUserMedia({
-                video: videoConstraint,
-                audio: false,
-            });
+            // If component unmounted or stopCamera was called while waiting on permission prompt, clean up immediately
+            if (cameraSessionRef.current !== sessionId) {
+                stream.getTracks().forEach(t => {
+                    try { t.stop(); } catch {}
+                });
+                return;
+            }
+
             streamRef.current = stream;
 
-            // Enumerate video inputs after permission granted for clean camera switching
+            // Populate available cameras after permission has been granted
             if (navigator.mediaDevices.enumerateDevices) {
                 const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
-                setCameraDevices(devices.filter(d => d.kind === 'videoinput'));
+                if (cameraSessionRef.current === sessionId) {
+                    setCameraDevices(devices.filter(d => d.kind === 'videoinput'));
+                }
             }
 
-            if (videoRef.current) {
-                videoRef.current.srcObject = stream;
-                await videoRef.current.play();
+            const video = videoRef.current;
+            if (!video) {
+                setCameraStarting(false);
+                return;
             }
 
+            video.setAttribute('playsinline', 'true');
+            video.muted = true;
+            video.autoplay = true;
+            video.srcObject = stream;
+
+            // Safely start playback without treating benign AbortError races as a camera failure
+            try {
+                await video.play();
+            } catch (playErr: any) {
+                if (cameraSessionRef.current !== sessionId) return;
+                if (playErr?.name !== 'AbortError') {
+                    console.warn('[InvigilatorCamera] Non-fatal video.play notice:', playErr);
+                }
+            }
+
+            if (cameraSessionRef.current !== sessionId) return;
             setCameraStarting(false);
 
-            const tick = () => {
-                if (scanBusyRef.current) return;
-                const video = videoRef.current;
-                const canvas = canvasRef.current;
-                if (video && canvas && video.readyState === video.HAVE_ENOUGH_DATA) {
-                    const width = video.videoWidth;
-                    const height = video.videoHeight;
-                    if (width > 0 && height > 0) {
-                        canvas.width = width;
-                        canvas.height = height;
+            const tick = (now: number) => {
+                if (cameraSessionRef.current !== sessionId || scanBusyRef.current) return;
+
+                // Scan at ~12-15fps for responsive detection without overheating mobile CPUs
+                if (now - lastScanTickRef.current >= 70) {
+                    lastScanTickRef.current = now;
+                    const v = videoRef.current;
+                    const canvas = canvasRef.current;
+                    if (v && canvas && v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0) {
+                        const width = v.videoWidth;
+                        const height = v.videoHeight;
+                        if (canvas.width !== width || canvas.height !== height) {
+                            canvas.width = width;
+                            canvas.height = height;
+                        }
                         const ctx = canvas.getContext('2d', { willReadFrequently: true });
                         if (ctx) {
-                            ctx.drawImage(video, 0, 0, width, height);
+                            ctx.drawImage(v, 0, 0, width, height);
                             const imgData = ctx.getImageData(0, 0, width, height);
                             const code = jsQR(imgData.data, width, height, {
                                 inversionAttempts: 'attemptBoth',
@@ -240,19 +296,20 @@ export default function InvigilatorPortal() {
             };
             rafRef.current = requestAnimationFrame(tick);
         } catch (err: any) {
+            if (cameraSessionRef.current !== sessionId) return;
             setCameraStarting(false);
             const name = err?.name || '';
             if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-                setCameraError('Camera permission was denied. Allow camera access in your browser settings and tap Retry Camera.');
+                setCameraError('Camera permission was denied. Allow camera permission in browser settings and tap Retry Camera.');
             } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
-                setCameraError('No camera device was detected on this device.');
+                setCameraError('No camera was found on this device.');
             } else if (name === 'NotReadableError' || name === 'TrackStartError') {
-                setCameraError('Camera is currently in use by another application. Close other camera apps and retry.');
+                setCameraError('Camera is busy in another app. Close other camera apps and tap Retry Camera.');
             } else {
-                setCameraError('Unable to access device camera. Check permissions and retry.');
+                setCameraError(`Unable to start camera (${err?.message || name || 'unknown error'}). Tap Retry Camera.`);
             }
         }
-    }, [cameraFacing, handleQrDetected, selectedDeviceId, stopCamera]);
+    }, [acquireCameraStream, handleQrDetected, stopCamera]);
 
     useEffect(() => {
         if (step === 'scanner' && !scanError && !scanLoading) {
@@ -318,6 +375,7 @@ export default function InvigilatorPortal() {
         setStudentCard(null);
         setActionError('');
         setScanError('');
+        setCameraError('');
         setDecisionNotice('');
         setConfirmReject(false);
         setStep('scanner');
@@ -326,33 +384,34 @@ export default function InvigilatorPortal() {
     const canDecide = studentCard && (studentCard.verificationStatus === 'PENDING' || studentCard.verificationStatus === 'SCANNED');
 
     return (
-        <div className="min-h-screen bg-slate-50 text-slate-900 font-sans flex flex-col">
+        <div className="min-h-screen w-full bg-slate-50 text-slate-900 font-sans flex flex-col">
             {/* Compact Mobile-First Header */}
-            <header className="bg-white border-b border-slate-200 px-4 py-3.5 flex items-center justify-between sticky top-0 z-30 shadow-sm">
+            <header className="w-full bg-white border-b border-slate-200 px-4 py-3.5 flex items-center justify-between sticky top-0 z-30 shadow-sm">
                 <div className="flex items-center gap-2.5 min-w-0">
                     <div className="w-9 h-9 rounded-lg bg-slate-900 text-white flex items-center justify-center shrink-0">
                         <ShieldCheck size={18} />
                     </div>
                     <div className="min-w-0">
-                        <h1 className="text-sm sm:text-base font-bold text-slate-900 truncate">EW SHIKEN – Invigilator Portal</h1>
+                        <h1 className="text-sm sm:text-base font-bold text-slate-900 truncate m-0 leading-tight">EW SHIKEN – Invigilator Portal</h1>
                         {authorizedExam ? (
-                            <p className="text-xs text-slate-500 truncate">
+                            <p className="text-xs text-slate-500 truncate mt-0.5">
                                 {authorizedExam.title} · Code <span className="font-mono font-semibold text-slate-800">{authorizedExam.exam_code}</span>
                             </p>
                         ) : (
-                            <p className="text-xs text-slate-500">Hall Identity Verification</p>
+                            <p className="text-xs text-slate-500 mt-0.5">Hall Identity Verification</p>
                         )}
                     </div>
                 </div>
                 {authorizedExam && step !== 'code' && (
                     <button
+                        type="button"
                         onClick={() => {
                             stopCamera();
                             setAuthorizedExam(null);
                             setStudentCard(null);
                             setStep('code');
                         }}
-                        className="text-xs font-semibold text-slate-600 hover:text-slate-900 px-3 py-2 rounded-lg border border-slate-200 bg-slate-50 flex items-center gap-1.5 shrink-0"
+                        className="text-xs font-semibold text-slate-600 hover:text-slate-900 px-3 py-2 rounded-lg border border-slate-200 bg-slate-50 flex items-center gap-1.5 shrink-0 ml-2"
                     >
                         <LogOut size={14} />
                         <span className="hidden sm:inline">Change Exam</span>
@@ -360,10 +419,10 @@ export default function InvigilatorPortal() {
                 )}
             </header>
 
-            <main className="flex-1 flex flex-col items-center justify-center p-4 sm:p-6">
+            <main className="w-full flex-1 flex flex-col items-center justify-center px-4 py-6">
                 {/* Invalid / Missing Bearer Link */}
                 {step === 'invalid_link' && (
-                    <div className="w-full max-w-md bg-white border border-red-200 rounded-2xl p-6 sm:p-8 shadow-sm text-center space-y-4">
+                    <div className="w-full max-w-[440px] mx-auto bg-white border border-red-200 rounded-2xl p-6 sm:p-8 shadow-sm text-center space-y-4">
                         <div className="w-14 h-14 bg-red-50 border border-red-100 rounded-xl flex items-center justify-center mx-auto text-red-600">
                             <AlertTriangle size={28} />
                         </div>
@@ -376,9 +435,9 @@ export default function InvigilatorPortal() {
 
                 {/* Step 1: Enter Exam Code */}
                 {step === 'code' && (
-                    <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 shadow-sm">
-                        <h2 className="text-xl font-bold text-slate-900 mb-1">Enter Examination Code</h2>
-                        <p className="text-sm text-slate-500 mb-6">
+                    <div className="w-full max-w-[440px] mx-auto bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 shadow-sm">
+                        <h2 className="text-xl font-bold text-slate-900 mb-1.5">Enter Examination Code</h2>
+                        <p className="text-sm text-slate-500 mb-6 leading-relaxed">
                             Confirm the examination code you are invigilating to launch the QR scanner.
                         </p>
 
@@ -402,29 +461,29 @@ export default function InvigilatorPortal() {
                                     placeholder="e.g. 1234"
                                     required
                                     autoFocus
-                                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-4 py-4 text-center text-xl font-mono font-bold tracking-widest text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900 focus:border-slate-900"
+                                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-4 py-3.5 text-center text-xl font-mono font-bold tracking-widest text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900 focus:border-slate-900"
                                 />
                             </div>
                             <button
                                 type="submit"
                                 disabled={codeLoading}
-                                className="w-full py-4 bg-slate-900 hover:bg-black text-white font-semibold rounded-xl text-base flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
+                                className="w-full py-3.5 px-4 bg-slate-900 hover:bg-black text-white font-semibold rounded-xl text-base flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
                             >
                                 {codeLoading ? <Loader2 size={20} className="animate-spin" /> : null}
-                                {codeLoading ? 'Validating...' : 'Continue'}
+                                <span>{codeLoading ? 'Validating...' : 'Continue'}</span>
                                 {!codeLoading && <ArrowRight size={18} />}
                             </button>
                         </form>
                     </div>
                 )}
 
-                {/* Step 2: Mobile Camera QR Scanner */}
+                {/* Step 2: Compact Mobile Camera QR Scanner */}
                 {step === 'scanner' && (
-                    <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl p-4 sm:p-6 shadow-sm space-y-4">
-                        <div className="flex items-center justify-between gap-2">
+                    <div className="w-full max-w-[440px] mx-auto bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 shadow-sm space-y-5">
+                        <div className="flex items-center justify-between gap-3">
                             <div>
                                 <h2 className="text-lg font-bold text-slate-900">Scan Student QR Code</h2>
-                                <p className="text-xs text-slate-500">Hold the camera steady in front of the student's screen.</p>
+                                <p className="text-xs text-slate-500 mt-0.5">Point camera at the QR code on the student's screen.</p>
                             </div>
                             <button
                                 type="button"
@@ -436,15 +495,46 @@ export default function InvigilatorPortal() {
                             </button>
                         </div>
 
-                        {scanLoading ? (
-                            <div className="aspect-square rounded-2xl bg-slate-100 border border-slate-200 flex flex-col items-center justify-center p-6 text-center space-y-3">
+                        {/* Keep video mounted while on scanner screen so stream binding never races */}
+                        <div className={scanLoading || scanError || cameraError ? 'hidden' : 'block'}>
+                            <div className="relative w-full max-w-[280px] aspect-square mx-auto rounded-2xl overflow-hidden bg-slate-950 border-2 border-slate-300 shadow-inner">
+                                <video
+                                    ref={videoRef}
+                                    playsInline
+                                    muted
+                                    autoPlay
+                                    controls={false}
+                                    className="w-full h-full object-cover"
+                                />
+                                <canvas ref={canvasRef} className="hidden" />
+
+                                {/* Centered Small Viewfinder Guide */}
+                                <div className="absolute inset-0 pointer-events-none flex items-center justify-center p-7">
+                                    <div className="w-full h-full border-2 border-white/85 rounded-xl shadow-[0_0_0_9999px_rgba(15,23,42,0.42)] flex items-center justify-center">
+                                        <ScanLine size={24} className="text-white/75" />
+                                    </div>
+                                </div>
+
+                                {cameraStarting && (
+                                    <div className="absolute inset-0 bg-slate-900/85 flex flex-col items-center justify-center text-white gap-2 p-4 text-center">
+                                        <Loader2 size={26} className="animate-spin" />
+                                        <span className="text-xs font-medium">Starting camera...</span>
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+
+                        {scanLoading && (
+                            <div className="w-full max-w-[280px] aspect-square mx-auto rounded-2xl bg-slate-100 border border-slate-200 flex flex-col items-center justify-center p-6 text-center space-y-3">
                                 <Loader2 size={36} className="animate-spin text-slate-800" />
                                 <p className="text-sm font-semibold text-slate-800">Verifying QR Token...</p>
                                 <p className="text-xs text-slate-500">Fetching student details securely.</p>
                             </div>
-                        ) : scanError ? (
-                            <div className="aspect-square rounded-2xl bg-red-50 border border-red-200 flex flex-col items-center justify-center p-6 text-center space-y-4">
-                                <XCircle size={40} className="text-red-600" />
+                        )}
+
+                        {!scanLoading && scanError && (
+                            <div className="w-full rounded-2xl bg-red-50 border border-red-200 flex flex-col items-center justify-center p-6 text-center space-y-4">
+                                <XCircle size={38} className="text-red-600" />
                                 <div className="space-y-1">
                                     <p className="text-base font-bold text-red-900">Verification Failed</p>
                                     <p className="text-sm text-red-800 leading-relaxed">{scanError}</p>
@@ -461,9 +551,11 @@ export default function InvigilatorPortal() {
                                     Retry Scan
                                 </button>
                             </div>
-                        ) : cameraError ? (
-                            <div className="aspect-square rounded-2xl bg-slate-100 border border-slate-200 flex flex-col items-center justify-center p-6 text-center space-y-4">
-                                <Camera size={40} className="text-slate-500" />
+                        )}
+
+                        {!scanLoading && !scanError && cameraError && (
+                            <div className="w-full rounded-2xl bg-slate-100 border border-slate-200 flex flex-col items-center justify-center p-6 text-center space-y-4">
+                                <Camera size={38} className="text-slate-500" />
                                 <div className="space-y-1">
                                     <p className="text-base font-bold text-slate-900">Camera Unavailable</p>
                                     <p className="text-sm text-slate-600 leading-relaxed">{cameraError}</p>
@@ -477,46 +569,21 @@ export default function InvigilatorPortal() {
                                     Retry Camera
                                 </button>
                             </div>
-                        ) : (
-                            <div className="relative aspect-square rounded-2xl overflow-hidden bg-slate-950 border border-slate-300">
-                                <video
-                                    ref={videoRef}
-                                    playsInline
-                                    muted
-                                    autoPlay
-                                    className="w-full h-full object-cover"
-                                />
-                                <canvas ref={canvasRef} className="hidden" />
-
-                                {/* Viewfinder Frame */}
-                                <div className="absolute inset-0 pointer-events-none flex items-center justify-center p-10">
-                                    <div className="w-full h-full border-2 border-white/80 rounded-2xl shadow-[0_0_0_9999px_rgba(15,23,42,0.45)] flex items-center justify-center">
-                                        <ScanLine size={28} className="text-white/70" />
-                                    </div>
-                                </div>
-
-                                {cameraStarting && (
-                                    <div className="absolute inset-0 bg-slate-900/80 flex flex-col items-center justify-center text-white gap-2">
-                                        <Loader2 size={28} className="animate-spin" />
-                                        <span className="text-xs font-medium">Starting camera...</span>
-                                    </div>
-                                )}
-                            </div>
                         )}
 
-                        <div className="text-xs text-slate-500 text-center pt-1">
-                            Ensure the student's QR code fills the frame cleanly.
-                        </div>
+                        <p className="text-xs text-slate-500 text-center">
+                            Hold the QR code steady inside the square viewfinder.
+                        </p>
                     </div>
                 )}
 
                 {/* Step 3: Verified Student Details & Allow / Reject Actions */}
                 {step === 'review' && studentCard && (
-                    <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl p-6 shadow-sm space-y-5">
+                    <div className="w-full max-w-[440px] mx-auto bg-white border border-slate-200 rounded-2xl p-6 shadow-sm space-y-5">
                         <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-4">
-                            <div>
-                                <p className="text-xs font-bold text-slate-400 uppercase tracking-wider">Student Verification</p>
-                                <h2 className="text-xl font-bold text-slate-900 mt-0.5">{studentCard.studentName}</h2>
+                            <div className="min-w-0">
+                                <p className="text-xs font-bold text-slate-400 uppercase tracking-wider">Student Details</p>
+                                <h2 className="text-xl font-bold text-slate-900 mt-0.5 break-words">{studentCard.studentName}</h2>
                             </div>
                             <span className={`px-2.5 py-1 rounded-md text-xs font-bold border shrink-0 ${
                                 studentCard.verificationStatus === 'APPROVED'
@@ -550,7 +617,7 @@ export default function InvigilatorPortal() {
                                 <span className="text-slate-500">Exam Code</span>
                                 <span className="font-mono font-semibold text-slate-800">{studentCard.examCode}</span>
                             </div>
-                            <div className="flex justify-between items-center gap-4 pt-1 border-t border-slate-200">
+                            <div className="flex justify-between items-center gap-4 pt-2 border-t border-slate-200">
                                 <span className="text-slate-500">Student Client</span>
                                 <span className={`inline-flex items-center gap-1.5 text-xs font-semibold ${
                                     studentCard.connectionStatus === 'CONNECTED' ? 'text-emerald-700' : 'text-amber-700'
