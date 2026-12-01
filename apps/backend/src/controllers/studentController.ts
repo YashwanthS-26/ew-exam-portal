@@ -3,6 +3,7 @@ import { supabase } from '../config/supabase';
 import { StudentAttempt } from '@ew-exam-portal/shared';
 import { validateAppVersion } from '../config/version';
 import { joinExam as examJoinExam } from './examController';
+import { formatQuestionsForClient } from '../utils/randomization';
 
 // Student joining the exam - delegates to authoritative examController.joinExam for 100% route consistency
 export const joinExam = async (req: Request, res: Response) => {
@@ -20,27 +21,64 @@ export const joinExam = async (req: Request, res: Response) => {
 
 export const getQuestionsForAttempt = async (req: Request, res: Response) => {
     try {
-        const { attemptId } = req.params;
+        const attemptId = String(req.params.attemptId);
 
-        const { data: attempt, error: attemptError } = await supabase
+        let { data: attempt, error: attemptError } = await supabase
             .from('student_attempts')
-            .select('assigned_question_ids, exam_id')
+            .select('assigned_question_ids, assigned_option_orders, exam_id')
             .eq('id', attemptId)
             .single();
+
+        if (attemptError && attemptError.code === '42703') {
+            const retry = await supabase
+                .from('student_attempts')
+                .select('assigned_question_ids, exam_id')
+                .eq('id', attemptId)
+                .single();
+            attempt = retry.data as any;
+            attemptError = retry.error;
+        }
 
         if (attemptError || !attempt) {
             return res.status(404).json({ error: 'Attempt not found' });
         }
 
+        const assignedIds: string[] = Array.isArray(attempt.assigned_question_ids)
+            ? attempt.assigned_question_ids
+            : [];
+
+        if (assignedIds.length === 0) {
+            return res.status(200).json([]);
+        }
+
+        const { data: exam } = await supabase
+            .from('exams')
+            .select('option_randomization_enabled')
+            .eq('id', attempt.exam_id)
+            .single();
+
+        const randomizeOptions = exam?.option_randomization_enabled !== undefined && exam?.option_randomization_enabled !== null
+            ? Boolean(exam.option_randomization_enabled)
+            : true;
+
         // Fetch the assigned questions (without the correct_option)
         const { data: questions, error: qError } = await supabase
             .from('questions')
             .select('id, question_text, option_a, option_b, option_c, option_d, marks, negative_marks')
-            .in('id', attempt.assigned_question_ids);
+            .in('id', assignedIds);
 
         if (qError) throw qError;
 
-        res.status(200).json(questions);
+        const questionsById = new Map((questions || []).map(q => [q.id, q]));
+        const formatted = formatQuestionsForClient({
+            questionsById,
+            assignedQuestionIds: assignedIds,
+            assignedOptionOrders: (attempt as any).assigned_option_orders,
+            attemptId,
+            randomizeOptions,
+        });
+
+        res.status(200).json(formatted);
 
     } catch (err) {
         console.error('Get questions error:', err);

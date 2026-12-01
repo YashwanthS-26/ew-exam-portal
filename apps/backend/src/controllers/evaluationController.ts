@@ -63,6 +63,17 @@ export const evaluateExam = async (attemptId: string, reason: string = 'normal')
         console.log(`[EVALUATE] Questions in exam: ${questions?.length ?? 0}`);
 
         const questionMap = new Map((questions || []).map(q => [q.id, q]));
+        const answerMap = new Map((answers || []).map(a => [a.question_id, a.selected_option]));
+
+        const normalizeCanonicalOptions = (raw: string | null | undefined): string => {
+            if (!raw) return '';
+            return String(raw)
+                .split(',')
+                .map(s => s.trim().toUpperCase())
+                .filter(Boolean)
+                .sort()
+                .join(',');
+        };
 
         let correctCount = 0;
         let wrongCount = 0;
@@ -79,19 +90,19 @@ export const evaluateExam = async (attemptId: string, reason: string = 'normal')
                 continue;
             }
 
-            const answer = answers?.find(a => a.question_id === qId);
+            const selectedOption = answerMap.get(qId);
 
-            if (!answer || answer.selected_option === null || answer.selected_option === '' || answer.selected_option === 'null') {
+            if (selectedOption === undefined || selectedOption === null || selectedOption === '' || selectedOption === 'null') {
                 skippedCount++;
-            } else if (answer.selected_option === q.correct_option) {
+            } else if (normalizeCanonicalOptions(selectedOption) === normalizeCanonicalOptions(q.correct_option)) {
                 correctCount++;
                 totalMarks += Number(q.marks);
-                console.log(`[EVALUATE] Q=${qId} CORRECT (${answer.selected_option}===${q.correct_option}) +${q.marks}`);
+                console.log(`[EVALUATE] Q=${qId} CORRECT (${selectedOption}===${q.correct_option}) +${q.marks}`);
             } else {
                 wrongCount++;
                 totalMarks -= Number(q.negative_marks);
                 negativeMarksTotal += Number(q.negative_marks);
-                console.log(`[EVALUATE] Q=${qId} WRONG (${answer.selected_option}!==${q.correct_option}) -${q.negative_marks}`);
+                console.log(`[EVALUATE] Q=${qId} WRONG (${selectedOption}!==${q.correct_option}) -${q.negative_marks}`);
             }
         }
 

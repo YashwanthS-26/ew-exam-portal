@@ -2,6 +2,12 @@ import { Request, Response } from 'express';
 import { supabase } from '../config/supabase';
 import { liveExams } from '../socket';
 import { REQUIRED_APP_VERSION, validateAppVersion } from '../config/version';
+import {
+    assignQuestionsForAttempt,
+    formatQuestionsForClient,
+    reconcileAttemptOptionOrders,
+    sortQuestionsDeterministically,
+} from '../utils/randomization';
 
 export const getAppVersionConfig = (_req: Request, res: Response) => {
     res.status(200).json({ requiredVersion: REQUIRED_APP_VERSION });
@@ -22,8 +28,8 @@ export const createExam = async (req: Request, res: Response) => {
         const {
             title, description, exam_code, duration_minutes,
             cooldown_minutes, total_questions_pool, questions_to_display,
-            randomization_enabled, show_results_to_students,
-            lock_question_navigation
+            randomization_enabled, option_randomization_enabled,
+            show_results_to_students, lock_question_navigation
         } = req.body;
 
         // Basic validation
@@ -52,6 +58,7 @@ export const createExam = async (req: Request, res: Response) => {
             cooldown_minutes: Number(cooldown_minutes) || 0,
             total_questions_pool: pool,
             randomization_enabled: randomization_enabled !== undefined ? randomization_enabled : true,
+            option_randomization_enabled: option_randomization_enabled !== undefined ? Boolean(option_randomization_enabled) : true,
             show_results_to_students: show_results_to_students !== undefined ? show_results_to_students : false,
             lock_question_navigation: lock_question_navigation !== undefined ? Boolean(lock_question_navigation) : false,
             created_by: (req as any).user?.id || null,
@@ -64,10 +71,23 @@ export const createExam = async (req: Request, res: Response) => {
 
         let { data, error } = await supabase.from('exams').insert([insertPayload]).select().single();
 
-        // Graceful fallback if lock_question_navigation column has not been added to Supabase yet
-        if (error && error.code === '42703' && 'lock_question_navigation' in insertPayload) {
-            console.warn('[DB] lock_question_navigation column not found on exams table, retrying insert without it');
-            delete insertPayload.lock_question_navigation;
+        // Graceful fallback if optional columns (lock_question_navigation / option_randomization_enabled) are not yet migrated
+        while (error && error.code === '42703') {
+            let stripped = false;
+            if ('option_randomization_enabled' in insertPayload && error.message?.includes('option_randomization_enabled')) {
+                console.warn('[DB] option_randomization_enabled column not found on exams table, retrying insert without it');
+                delete insertPayload.option_randomization_enabled;
+                stripped = true;
+            } else if ('lock_question_navigation' in insertPayload && error.message?.includes('lock_question_navigation')) {
+                console.warn('[DB] lock_question_navigation column not found on exams table, retrying insert without it');
+                delete insertPayload.lock_question_navigation;
+                stripped = true;
+            } else if ('option_randomization_enabled' in insertPayload || 'lock_question_navigation' in insertPayload) {
+                delete insertPayload.option_randomization_enabled;
+                delete insertPayload.lock_question_navigation;
+                stripped = true;
+            }
+            if (!stripped) break;
             const retry = await supabase.from('exams').insert([insertPayload]).select().single();
             data = retry.data;
             error = retry.error;
@@ -199,7 +219,7 @@ export const addQuestions = async (req: Request, res: Response) => {
 
         const optionLetters = ['A', 'B', 'C', 'D'];
 
-        const questionsToInsert = questions.map((q: any) => {
+        const questionsToInsert = questions.map((q: any, idx: number) => {
             const options: any[] = q.options || [];
             const correctIndex = options.findIndex((o: any) => o.isCorrect === true);
             const correctOption = correctIndex >= 0 ? optionLetters[correctIndex] : 'A';
@@ -214,6 +234,7 @@ export const addQuestions = async (req: Request, res: Response) => {
                 correct_option: correctOption,
                 marks: Number(q.marks) || 1,
                 negative_marks: Number(q.negativeMarks) || 0,
+                order_index: q.order_index !== undefined ? Number(q.order_index) : idx,
             };
         });
 
@@ -250,15 +271,27 @@ export const getExamQuestions = async (req: Request, res: Response) => {
 export const updateExam = async (req: Request, res: Response) => {
     try {
         const { id } = req.params;
-        const updates = req.body;
+        const updates = { ...req.body };
         let { data, error } = await supabase.from('exams').update(updates).eq('id', id).select().single();
         
-        // Fallback if lock_question_navigation column not yet migrated in Supabase
-        if (error && error.code === '42703' && 'lock_question_navigation' in updates) {
-            console.warn('[DB] lock_question_navigation column not found on exams table, retrying update without it');
-            const fallbackUpdates = { ...updates };
-            delete fallbackUpdates.lock_question_navigation;
-            const retry = await supabase.from('exams').update(fallbackUpdates).eq('id', id).select().single();
+        // Graceful fallback if optional columns (lock_question_navigation / option_randomization_enabled) are not yet migrated
+        while (error && error.code === '42703') {
+            let stripped = false;
+            if ('option_randomization_enabled' in updates && error.message?.includes('option_randomization_enabled')) {
+                console.warn('[DB] option_randomization_enabled column not found on exams table, retrying update without it');
+                delete updates.option_randomization_enabled;
+                stripped = true;
+            } else if ('lock_question_navigation' in updates && error.message?.includes('lock_question_navigation')) {
+                console.warn('[DB] lock_question_navigation column not found on exams table, retrying update without it');
+                delete updates.lock_question_navigation;
+                stripped = true;
+            } else if ('option_randomization_enabled' in updates || 'lock_question_navigation' in updates) {
+                delete updates.option_randomization_enabled;
+                delete updates.lock_question_navigation;
+                stripped = true;
+            }
+            if (!stripped) break;
+            const retry = await supabase.from('exams').update(updates).eq('id', id).select().single();
             data = retry.data;
             error = retry.error;
         }
@@ -774,55 +807,47 @@ export const joinExam = async (req: Request, res: Response) => {
 
         // Exam is ACTIVE — students can join freely, no cooldown window
 
-        // Fetch questions (randomized if enabled)
-        let questionsQuery = supabase
+        // Fetch full exam question pool deterministically (NEVER slice before checking existingAttempt)
+        const { data: rawQuestions, error: qErr } = await supabase
             .from('questions')
-            .select('id, question_text, option_a, option_b, option_c, option_d, marks, negative_marks')
-            .eq('exam_id', exam.id);
-
-        const { data: allQuestions, error: qErr } = await questionsQuery;
+            .select('id, question_text, option_a, option_b, option_c, option_d, marks, negative_marks, order_index, created_at')
+            .eq('exam_id', exam.id)
+            .order('order_index', { ascending: true })
+            .order('created_at', { ascending: true })
+            .order('id', { ascending: true });
         if (qErr) throw qErr;
 
-        let questions = allQuestions || [];
-
-        // Randomize if enabled
-        if (exam.randomization_enabled && questions.length > 0) {
-            questions = questions.sort(() => Math.random() - 0.5);
-        }
-
-        // Limit to questions_to_display
-        const limit = Number(exam.questions_to_display) || questions.length;
-        if (questions.length > limit) {
-            questions = questions.slice(0, limit);
-        }
-
-        if (questions.length === 0) {
+        const allQuestions = sortQuestionsDeterministically(rawQuestions || []);
+        if (allQuestions.length === 0) {
             return res.status(400).json({ error: 'This exam has no questions yet. Contact your teacher.' });
         }
 
-        // Create attempt record — handle duplicate roll_number for same exam gracefully
+        const questionsById = new Map<string, Record<string, any>>(
+            allQuestions.map(q => [q.id, q])
+        );
+
+        const randomizeQuestions = Boolean(exam.randomization_enabled);
+        const randomizeOptions = exam.option_randomization_enabled !== undefined && exam.option_randomization_enabled !== null
+            ? Boolean(exam.option_randomization_enabled)
+            : true;
+
         let attemptId: string | null = null;
         let assignedQuestionIds: string[] = [];
+        let assignedOptionOrders: Record<string, string[]> = {};
         const totalDurationSec = (Number(exam.duration_minutes) || 30) * 60;
         let remainingSeconds = totalDurationSec;
+        let isExistingAttempt = false;
 
-        // Check if this student already has an attempt for this exam
-        const { data: existingAttempt } = await supabase
-            .from('student_attempts')
-            .select('*')
-            .eq('exam_id', exam.id)
-            .eq('roll_number', roll_number.trim())
-            .single();
-
-        if (existingAttempt) {
-            const attempt = existingAttempt as any;
-            // CRITICAL: Block duplicate logins if already submitted or ended!
+        // Helper to recover/hydrate an existing attempt deterministically without reshuffling
+        const loadExistingAttempt = async (attempt: any) => {
             if (['SUBMITTED', 'FORCE_SUBMITTED', 'AUTO_SUBMITTED'].includes(attempt.status)) {
-                return res.status(403).json({ error: 'You have already submitted this exam.' });
+                return { blockedStatus: 403, blockedError: 'You have already submitted this exam.' };
             }
             if (attempt.status === 'ENDED_BY_ADMIN') {
-                return res.status(403).json({ error: 'Your exam was ended by the admin.' });
+                return { blockedStatus: 403, blockedError: 'Your exam was ended by the admin.' };
             }
+
+            isExistingAttempt = true;
             attemptId = attempt.id;
 
             // Calculate remaining seconds accurately based on attempt's own start_time
@@ -837,41 +862,146 @@ export const joinExam = async (req: Request, res: Response) => {
                     .eq('id', attemptId);
                 remainingSeconds = totalDurationSec;
             }
-            
-            // If they already have assigned questions, use them
-            const assignedIds = attempt.assigned_question_ids as string[];
-            if (assignedIds && assignedIds.length > 0) {
-                // Filter questions to match assigned ones
-                const assignedSet = new Set(assignedIds!);
-                questions = questions.filter(q => assignedSet.has(q.id));
-                // Sort them to match the original assigned order
-                questions.sort((a, b) => assignedIds!.indexOf(a.id) - assignedIds!.indexOf(b.id));
+
+            const rawAssignedIds = Array.isArray(attempt.assigned_question_ids)
+                ? (attempt.assigned_question_ids as string[]).filter(id => questionsById.has(id))
+                : [];
+
+            let needsUpdate = false;
+            const updatePayload: Record<string, any> = {};
+
+            if (rawAssignedIds.length > 0) {
+                assignedQuestionIds = rawAssignedIds;
             } else {
-                // If for some reason it's null, we update it
-                assignedQuestionIds = questions.map(q => q.id);
-                console.log('UPDATING existing attempt with IDs:', assignedQuestionIds);
-                await supabase.from('student_attempts').update({ assigned_question_ids: assignedQuestionIds }).eq('id', attemptId);
+                // Legacy row with null/empty assigned_question_ids — initialize once
+                const init = assignQuestionsForAttempt({
+                    allQuestions,
+                    questionsToDisplay: exam.questions_to_display,
+                    randomizeQuestions,
+                    randomizeOptions,
+                });
+                assignedQuestionIds = init.assignedQuestionIds;
+                updatePayload.assigned_question_ids = assignedQuestionIds;
+                needsUpdate = true;
+            }
+
+            const reconciled = reconcileAttemptOptionOrders({
+                questionsById,
+                assignedQuestionIds,
+                persistedOptionOrders: attempt.assigned_option_orders,
+                randomizeOptions,
+            });
+            assignedOptionOrders = reconciled.optionOrders;
+
+            if (reconciled.changed) {
+                updatePayload.assigned_option_orders = assignedOptionOrders;
+                needsUpdate = true;
+            }
+
+            if (needsUpdate && attemptId) {
+                const { error: updErr } = await supabase
+                    .from('student_attempts')
+                    .update(updatePayload)
+                    .eq('id', attemptId);
+                // Graceful fallback if assigned_option_orders column has not been migrated yet
+                if (updErr && updErr.code === '42703' && 'assigned_option_orders' in updatePayload) {
+                    delete updatePayload.assigned_option_orders;
+                    if (Object.keys(updatePayload).length > 0) {
+                        await supabase.from('student_attempts').update(updatePayload).eq('id', attemptId);
+                    }
+                }
+            }
+
+            return null;
+        };
+
+        // Check if this student already has an attempt for this exam
+        const { data: existingAttempt } = await supabase
+            .from('student_attempts')
+            .select('*')
+            .eq('exam_id', exam.id)
+            .eq('roll_number', roll_number.trim())
+            .single();
+
+        if (existingAttempt) {
+            const blocked = await loadExistingAttempt(existingAttempt);
+            if (blocked) {
+                return res.status(blocked.blockedStatus).json({ error: blocked.blockedError });
             }
         } else {
             // Fresh attempt (First time, or after Admin granted Re-attempt)
-            assignedQuestionIds = questions.map(q => q.id);
+            // Fetch existing question orders in this exam to avoid identical sequences across students
+            let existingQuestionOrders: string[][] = [];
+            if (randomizeQuestions) {
+                const { data: priorAttempts } = await supabase
+                    .from('student_attempts')
+                    .select('assigned_question_ids')
+                    .eq('exam_id', exam.id);
+                if (priorAttempts) {
+                    existingQuestionOrders = priorAttempts
+                        .map((a: any) => a.assigned_question_ids)
+                        .filter((ids: any) => Array.isArray(ids) && ids.length > 0);
+                }
+            }
+
+            const generated = assignQuestionsForAttempt({
+                allQuestions,
+                questionsToDisplay: exam.questions_to_display,
+                randomizeQuestions,
+                randomizeOptions,
+                existingQuestionOrders,
+            });
+            assignedQuestionIds = generated.assignedQuestionIds;
+            assignedOptionOrders = generated.assignedOptionOrders;
+
             const nowISO = new Date().toISOString();
-            const { data: attempt, error: attErr } = await supabase
+            const attemptInsert: Record<string, any> = {
+                exam_id: exam.id,
+                student_name: student_name.trim(),
+                roll_number: roll_number.trim(),
+                department: department ? department.trim() : null,
+                status: 'WAITING',
+                start_time: nowISO,
+                assigned_question_ids: assignedQuestionIds,
+                assigned_option_orders: assignedOptionOrders,
+            };
+
+            let { data: attempt, error: attErr } = await supabase
                 .from('student_attempts')
-                .insert({
-                    exam_id: exam.id,
-                    student_name: student_name.trim(),
-                    roll_number: roll_number.trim(),
-                    department: department ? department.trim() : null,
-                    status: 'WAITING',
-                    start_time: nowISO,
-                    assigned_question_ids: assignedQuestionIds
-                })
+                .insert(attemptInsert)
                 .select('*')
                 .single();
 
-            if (attempt) {
-                console.log('Inserted attempt:', attempt);
+            // Graceful fallback if assigned_option_orders column has not been migrated yet
+            if (attErr && attErr.code === '42703' && 'assigned_option_orders' in attemptInsert) {
+                console.warn('[DB] assigned_option_orders column not found on student_attempts, retrying insert without it');
+                delete attemptInsert.assigned_option_orders;
+                const retry = await supabase
+                    .from('student_attempts')
+                    .insert(attemptInsert)
+                    .select('*')
+                    .single();
+                attempt = retry.data;
+                attErr = retry.error;
+            }
+
+            // Concurrency guard: if two simultaneous requests raced for the same (exam_id, roll_number)
+            if (attErr && attErr.code === '23505') {
+                const { data: winnerAttempt } = await supabase
+                    .from('student_attempts')
+                    .select('*')
+                    .eq('exam_id', exam.id)
+                    .eq('roll_number', roll_number.trim())
+                    .single();
+
+                if (winnerAttempt) {
+                    const blocked = await loadExistingAttempt(winnerAttempt);
+                    if (blocked) {
+                        return res.status(blocked.blockedStatus).json({ error: blocked.blockedError });
+                    }
+                    attempt = winnerAttempt;
+                    attErr = null;
+                }
             }
 
             if (attErr || !attempt) {
@@ -881,13 +1011,16 @@ export const joinExam = async (req: Request, res: Response) => {
                     details: attErr?.details || null,
                 });
             }
+
             attemptId = attempt.id;
-            remainingSeconds = totalDurationSec;
+            if (!isExistingAttempt) {
+                remainingSeconds = totalDurationSec;
+            }
         }
 
         // Fetch existing answers if this is a reconnect or resuming attempt
         let existingAnswersMap: Record<string, string> = {};
-        if (existingAttempt && attemptId) {
+        if (isExistingAttempt && attemptId) {
             const { data: dbAnswers } = await supabase
                 .from('student_answers')
                 .select('question_id, selected_option')
@@ -901,7 +1034,15 @@ export const joinExam = async (req: Request, res: Response) => {
             }
         }
 
-        // Return everything the student client needs
+        const formattedQuestions = formatQuestionsForClient({
+            questionsById,
+            assignedQuestionIds,
+            assignedOptionOrders,
+            attemptId: attemptId!,
+            randomizeOptions,
+        });
+
+        // Return everything the student client needs (without answer keys)
         res.status(200).json({
             attemptId: attemptId,
             remaining_seconds: remainingSeconds,
@@ -914,20 +1055,11 @@ export const joinExam = async (req: Request, res: Response) => {
                 duration_minutes: exam.duration_minutes,
                 show_results_to_students: exam.show_results_to_students,
                 lock_question_navigation: Boolean(exam.lock_question_navigation),
+                randomization_enabled: randomizeQuestions,
+                option_randomization_enabled: randomizeOptions,
                 start_time: exam.start_time,
             },
-            questions: questions.map((q: any) => ({
-                id: q.id,
-                text: q.question_text,
-                options: [
-                    { id: 'A', text: q.option_a || '' },
-                    { id: 'B', text: q.option_b || '' },
-                    { id: 'C', text: q.option_c || '' },
-                    { id: 'D', text: q.option_d || '' },
-                ].filter(o => o.text.trim() !== ''),
-                marks: Number(q.marks) || 1,
-                negativeMarks: Number(q.negative_marks) || 0,
-            })),
+            questions: formattedQuestions,
         });
     } catch (err) {
         console.error('Join exam error:', err);

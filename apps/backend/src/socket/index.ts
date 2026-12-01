@@ -195,7 +195,20 @@ export const setupSocketHandlers = (io: Server) => {
         });
 
         socket.on('restart_student', async (payload: { attemptId: string; socketId: string; examId: string }) => {
-            await supabase.from('student_attempts').update({ status: 'WAITING' }).eq('id', payload.attemptId);
+            const { error: restartErr } = await supabase
+                .from('student_attempts')
+                .update({
+                    status: 'WAITING',
+                    assigned_question_ids: null,
+                    assigned_option_orders: null,
+                })
+                .eq('id', payload.attemptId);
+            if (restartErr && restartErr.code === '42703') {
+                await supabase
+                    .from('student_attempts')
+                    .update({ status: 'WAITING', assigned_question_ids: null })
+                    .eq('id', payload.attemptId);
+            }
             await supabase.from('student_answers').delete().eq('attempt_id', payload.attemptId);
             if (payload.socketId) {
                 io.to(payload.socketId).emit('restart_student');

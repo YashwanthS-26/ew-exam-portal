@@ -22,6 +22,7 @@ export interface Exam {
     total_questions_pool: number;
     questions_to_display: number;
     randomization_enabled: boolean;
+    option_randomization_enabled?: boolean;
     show_results_to_students: boolean;
     lock_question_navigation?: boolean;
     status: ExamStatus;
@@ -55,6 +56,7 @@ export interface StudentAttempt {
     end_time?: string;
     status: AttemptStatus;
     assigned_question_ids?: string[];
+    assigned_option_orders?: Record<string, string[]>;
 }
 
 export interface StudentAnswer {

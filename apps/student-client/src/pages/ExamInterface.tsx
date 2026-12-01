@@ -203,7 +203,7 @@ export default function ExamInterface() {
                 attemptId: session.attemptId,
                 name: session.studentName,
                 rollNumber: session.rollNumber,
-                appVersion: session.appVersion || '1.1',
+                appVersion: session.appVersion || '1.2',
             });
         });
         socket.on('version_error', (data: any) => {

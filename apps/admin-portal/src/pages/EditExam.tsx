@@ -30,6 +30,7 @@ export default function EditExam() {
         cooldown_minutes: 0,
         total_questions_pool: 0,
         randomization_enabled: true,
+        option_randomization_enabled: true,
         show_results_to_students: false,
         lock_question_navigation: false,
         status: 'DRAFT'
@@ -49,6 +50,7 @@ export default function EditExam() {
                     cooldown_minutes: res.data.cooldown_minutes || 0,
                     total_questions_pool: res.data.total_questions_pool || 0,
                     randomization_enabled: res.data.randomization_enabled ?? true,
+                    option_randomization_enabled: res.data.option_randomization_enabled ?? true,
                     show_results_to_students: res.data.show_results_to_students ?? false,
                     lock_question_navigation: Boolean(res.data.lock_question_navigation),
                     status: res.data.status || 'DRAFT'
@@ -209,12 +211,28 @@ export default function EditExam() {
                                 <div className="flex items-center justify-between p-4 rounded-lg border border-slate-200 bg-slate-50">
                                     <div>
                                         <h3 className="text-sm font-semibold text-slate-900">Randomize Question Order</h3>
-                                        <p className="text-xs text-slate-500 mt-0.5">Each student sees a different sequence.</p>
+                                        <p className="text-xs text-slate-500 mt-0.5">Each student receives an independent randomized question sequence.</p>
                                     </div>
                                     <label className="relative inline-flex items-center cursor-pointer">
                                         <input 
                                             checked={examData.randomization_enabled} 
                                             onChange={e => setExamData({...examData, randomization_enabled: e.target.checked})} 
+                                            className="sr-only peer" 
+                                            type="checkbox" 
+                                            disabled={isReadonly}
+                                        />
+                                        <div className="w-11 h-6 bg-slate-300 peer-focus:outline-none peer-focus:ring-2 peer-focus:ring-offset-2 peer-focus:ring-primary rounded-full peer peer-checked:after:translate-x-5 peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-primary"></div>
+                                    </label>
+                                </div>
+                                <div className="flex items-center justify-between p-4 rounded-lg border border-slate-200 bg-slate-50">
+                                    <div>
+                                        <h3 className="text-sm font-semibold text-slate-900">Randomize Answer Options</h3>
+                                        <p className="text-xs text-slate-500 mt-0.5">Independently shuffle MCQ options for every question and every student.</p>
+                                    </div>
+                                    <label className="relative inline-flex items-center cursor-pointer">
+                                        <input 
+                                            checked={examData.option_randomization_enabled} 
+                                            onChange={e => setExamData({...examData, option_randomization_enabled: e.target.checked})} 
                                             className="sr-only peer" 
                                             type="checkbox" 
                                             disabled={isReadonly}
@@ -304,7 +322,11 @@ export default function EditExam() {
                                 <div className="flex flex-wrap gap-2">
                                     <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border ${examData.randomization_enabled ? 'bg-slate-50 border-slate-200 text-slate-700' : 'bg-slate-50 border-slate-200 text-slate-400'}`}>
                                         <Shuffle size={14} className={examData.randomization_enabled ? "text-primary" : "text-slate-400"} /> 
-                                        Randomize
+                                        Randomize Qs
+                                    </span>
+                                    <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border ${examData.option_randomization_enabled ? 'bg-slate-50 border-slate-200 text-slate-700' : 'bg-slate-50 border-slate-200 text-slate-400'}`}>
+                                        <Shuffle size={14} className={examData.option_randomization_enabled ? "text-primary" : "text-slate-400"} /> 
+                                        Shuffle Options
                                     </span>
                                     <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border ${examData.show_results_to_students ? 'bg-emerald-50 border-emerald-200 text-emerald-700' : 'bg-slate-50 border-slate-200 text-slate-400'}`}>
                                         {examData.show_results_to_students ? <Eye size={14} className="text-emerald-600" /> : <EyeOff size={14} className="text-slate-400" />}
