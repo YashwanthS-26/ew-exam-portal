@@ -1,15 +1,28 @@
 import { io, Socket } from 'socket.io-client';
 
-const SOCKET_URL = import.meta.env.VITE_SOCKET_URL || 'https://ew-exam-portal-backend.onrender.com';
+const RAW_SOCKET_URL = (import.meta.env.VITE_SOCKET_URL || import.meta.env.VITE_API_URL || 'https://ew-exam-portal-backend.onrender.com')
+  .replace(/\/+$/, '')
+  .replace(/\/api$/, '');
 
 class SocketService {
   private socket: Socket | null = null;
   private monitorExamId: string | null = null;
+  private authTokenSnapshot: string | null = null;
 
   connect() {
+    const currentToken = localStorage.getItem('auth_token') || '';
+    if (this.socket && this.authTokenSnapshot !== currentToken) {
+      this.socket.disconnect();
+      this.socket = null;
+    }
+
     if (!this.socket) {
-      this.socket = io(SOCKET_URL, {
+      this.authTokenSnapshot = currentToken;
+      this.socket = io(RAW_SOCKET_URL, {
         transports: ['polling', 'websocket'],
+        auth: (cb) => {
+          cb({ token: localStorage.getItem('auth_token') || '' });
+        },
         autoConnect: true,
         reconnection: true,
         reconnectionAttempts: Infinity,
@@ -46,6 +59,7 @@ class SocketService {
       this.socket = null;
     }
     this.monitorExamId = null;
+    this.authTokenSnapshot = null;
   }
 
   getSocket(): Socket | null {

@@ -8,8 +8,14 @@ import {
     Building, FileText, Monitor, AlertTriangle, QrCode, WifiOff
 } from 'lucide-react';
 
-const SOCKET_URL = (import.meta as any).env?.VITE_SOCKET_URL || 'https://ew-exam-portal-backend.onrender.com';
-const API_BASE = ((import.meta as any).env?.VITE_API_URL || 'https://ew-exam-portal-backend.onrender.com') + '/api';
+const RAW_SOCKET_URL = ((import.meta as any).env?.VITE_SOCKET_URL || (import.meta as any).env?.VITE_API_URL || 'https://ew-exam-portal-backend.onrender.com')
+    .replace(/\/+$/, '')
+    .replace(/\/api$/, '');
+const RAW_API_ROOT = ((import.meta as any).env?.VITE_API_URL || 'https://ew-exam-portal-backend.onrender.com')
+    .replace(/\/+$/, '')
+    .replace(/\/api$/, '');
+const SOCKET_URL = RAW_SOCKET_URL;
+const API_BASE = `${RAW_API_ROOT}/api`;
 
 const FORBIDDEN_LABELS: Record<string, string> = {
     chrome: 'Google Chrome',
@@ -314,8 +320,26 @@ export default function StudentWelcome() {
             setQrSocketConnected(false);
         };
 
-        const onQrStatus = (payload: { status: QrVerificationStatus }) => {
+        const onQrStatus = async (payload: { status: QrVerificationStatus; qrToken?: string | null }) => {
             if (!payload?.status) return;
+            if (payload.qrToken) {
+                try {
+                    const regeneratedUrl = await QRCode.toDataURL(payload.qrToken, {
+                        width: 240,
+                        margin: 1,
+                        color: { dark: '#0f172a', light: '#ffffff' },
+                    });
+                    setQrState(prev => prev ? {
+                        ...prev,
+                        verificationStatus: payload.status,
+                        qrToken: payload.qrToken || null,
+                        qrDataUrl: regeneratedUrl,
+                    } : prev);
+                    return;
+                } catch {
+                    // Fallback to updating status cleanly
+                }
+            }
             setQrState(prev => prev ? { ...prev, verificationStatus: payload.status } : prev);
         };
 

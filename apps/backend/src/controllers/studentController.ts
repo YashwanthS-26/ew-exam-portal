@@ -1,9 +1,156 @@
 import { Request, Response } from 'express';
 import { supabase } from '../config/supabase';
-import { StudentAttempt } from '@ew-exam-portal/shared';
-import { validateAppVersion } from '../config/version';
 import { joinExam as examJoinExam } from './examController';
 import { formatQuestionsForClient } from '../utils/randomization';
+import { updateLiveStudentAnswers } from '../socket';
+
+export const TERMINAL_ATTEMPT_STATUSES = new Set([
+    'SUBMITTED',
+    'FORCE_SUBMITTED',
+    'AUTO_SUBMITTED',
+    'ENDED_BY_ADMIN',
+]);
+
+export interface IncomingAnswerItem {
+    questionId: string;
+    selectedOption: string | null;
+}
+
+export type PersistAnswersResult =
+    | { ok: true; saved: number }
+    | { ok: false; status: number; error: string; terminal?: boolean };
+
+/**
+ * Validates and idempotently persists answers for an active attempt.
+ * Shared between HTTP POST /answers and HTTP POST /submit fallback.
+ */
+export const persistAnswersForAttempt = async (
+    attemptId: string,
+    rawAnswers: IncomingAnswerItem[]
+): Promise<PersistAnswersResult> => {
+    if (!attemptId || !Array.isArray(rawAnswers) || rawAnswers.length === 0) {
+        return { ok: false, status: 400, error: 'Invalid payload' };
+    }
+
+    const { data: attempt, error: attemptErr } = await supabase
+        .from('student_attempts')
+        .select('id, exam_id, status, assigned_question_ids')
+        .eq('id', attemptId)
+        .maybeSingle();
+
+    if (attemptErr || !attempt) {
+        return { ok: false, status: 404, error: 'Attempt not found' };
+    }
+
+    if (TERMINAL_ATTEMPT_STATUSES.has(attempt.status)) {
+        return {
+            ok: false,
+            status: 403,
+            error: 'This examination attempt is already finalized and cannot be modified.',
+            terminal: true,
+        };
+    }
+
+    const assignedIds: string[] = Array.isArray(attempt.assigned_question_ids)
+        ? attempt.assigned_question_ids
+        : [];
+    const assignedSet = assignedIds.length > 0 ? new Set(assignedIds) : null;
+
+    // Deduplicate within batch (latest entry wins) and restrict strictly to assigned questions
+    const dedupedMap = new Map<string, string | null>();
+    for (const item of rawAnswers) {
+        const qId = String(item?.questionId || '').trim();
+        if (!qId) continue;
+        if (assignedSet && !assignedSet.has(qId)) continue;
+        const opt = item.selectedOption === undefined || item.selectedOption === '' ? null : item.selectedOption;
+        dedupedMap.set(qId, opt);
+    }
+
+    const answers = Array.from(dedupedMap.entries()).map(([questionId, selectedOption]) => ({
+        questionId,
+        selectedOption,
+    }));
+
+    if (answers.length === 0) {
+        return { ok: false, status: 400, error: 'No valid assigned question IDs in payload' };
+    }
+
+    if (attempt.exam_id) {
+        const { data: exam } = await supabase
+            .from('exams')
+            .select('lock_question_navigation')
+            .eq('id', attempt.exam_id)
+            .maybeSingle();
+
+        if (exam?.lock_question_navigation && assignedIds.length > 0) {
+            const { data: existingAnswers } = await supabase
+                .from('student_answers')
+                .select('question_id, selected_option')
+                .eq('attempt_id', attemptId)
+                .not('selected_option', 'is', null);
+
+            const answeredMap = new Map((existingAnswers || []).map(a => [a.question_id, a.selected_option]));
+            const incomingMap = new Map(answers.map(a => [a.questionId, a.selectedOption]));
+
+            for (const a of answers) {
+                const qIndex = assignedIds.indexOf(a.questionId);
+                if (qIndex > 0) {
+                    for (let j = 0; j < qIndex; j++) {
+                        const prevQId = assignedIds[j];
+                        const hasPrev = answeredMap.has(prevQId) || (incomingMap.has(prevQId) && incomingMap.get(prevQId) !== null);
+                        if (!hasPrev) {
+                            return {
+                                ok: false,
+                                status: 403,
+                                error: 'Question navigation is locked. Questions must be answered sequentially.',
+                            };
+                        }
+                    }
+                }
+
+                if (answeredMap.has(a.questionId) && a.selectedOption !== answeredMap.get(a.questionId)) {
+                    let hasSubsequentAnswered = false;
+                    for (let k = qIndex + 1; k < assignedIds.length; k++) {
+                        if (answeredMap.has(assignedIds[k])) {
+                            hasSubsequentAnswered = true;
+                            break;
+                        }
+                    }
+                    if (hasSubsequentAnswered) {
+                        return {
+                            ok: false,
+                            status: 403,
+                            error: 'Question navigation is locked. You cannot modify previous answers.',
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    const nowISO = new Date().toISOString();
+    const upsertPayload = answers.map(a => ({
+        attempt_id: attemptId,
+        question_id: a.questionId,
+        selected_option: a.selectedOption,
+        saved_at: nowISO,
+    }));
+
+    const { error } = await supabase
+        .from('student_answers')
+        .upsert(upsertPayload, { onConflict: 'attempt_id, question_id' });
+
+    if (error) {
+        console.error('[saveAnswers] Supabase upsert error:', error);
+        return { ok: false, status: 500, error: 'Failed to save answers' };
+    }
+
+    if (attempt.exam_id) {
+        updateLiveStudentAnswers(attempt.exam_id, attemptId, answers);
+    }
+
+    return { ok: true, saved: answers.length };
+};
 
 // Student joining the exam - delegates to authoritative examController.joinExam for 100% route consistency
 export const joinExam = async (req: Request, res: Response) => {
@@ -89,95 +236,20 @@ export const getQuestionsForAttempt = async (req: Request, res: Response) => {
 // Bulk save answers directly to Supabase via HTTP — the guaranteed reliable save path
 export const saveAnswers = async (req: Request, res: Response) => {
     try {
-        const { attemptId } = req.params;
-        const { answers } = req.body as {
-            answers: { questionId: string; selectedOption: string | null }[];
+        const attemptId = String(req.params.attemptId || '').trim();
+        const { answers } = (req.body || {}) as {
+            answers: IncomingAnswerItem[];
         };
 
-        if (!attemptId || !answers || !Array.isArray(answers) || answers.length === 0) {
-            return res.status(400).json({ error: 'Invalid payload' });
+        const outcome = await persistAnswersForAttempt(attemptId, answers);
+        if (!outcome.ok) {
+            return res.status(outcome.status).json({
+                error: outcome.error,
+                ...(outcome.terminal ? { terminal: true } : {}),
+            });
         }
 
-        // Server-side validation for Lock Question Navigation
-        const { data: attempt } = await supabase
-            .from('student_attempts')
-            .select('exam_id, assigned_question_ids')
-            .eq('id', attemptId)
-            .single();
-
-        if (attempt?.exam_id) {
-            const { data: exam } = await supabase
-                .from('exams')
-                .select('lock_question_navigation')
-                .eq('id', attempt.exam_id)
-                .single();
-
-            if (exam?.lock_question_navigation) {
-                const assignedIds: string[] = attempt.assigned_question_ids || [];
-                if (assignedIds.length > 0) {
-                    // Fetch existing answers from database
-                    const { data: existingAnswers } = await supabase
-                        .from('student_answers')
-                        .select('question_id, selected_option')
-                        .eq('attempt_id', attemptId)
-                        .not('selected_option', 'is', null);
-
-                    const answeredMap = new Map((existingAnswers || []).map(a => [a.question_id, a.selected_option]));
-                    const incomingMap = new Map(answers.map(a => [a.questionId, a.selectedOption]));
-
-                    for (const a of answers) {
-                        const qIndex = assignedIds.indexOf(a.questionId);
-                        if (qIndex > 0) {
-                            // Ensure all preceding questions have an answer (either saved in DB or present in batch)
-                            for (let j = 0; j < qIndex; j++) {
-                                const prevQId = assignedIds[j];
-                                const hasPrev = answeredMap.has(prevQId) || (incomingMap.has(prevQId) && incomingMap.get(prevQId) !== null);
-                                if (!hasPrev) {
-                                    return res.status(403).json({
-                                        error: 'Question navigation is locked. Questions must be answered sequentially.'
-                                    });
-                                }
-                            }
-                        }
-
-                        // Prevent modifying a previous question if a subsequent question has already been answered
-                        if (answeredMap.has(a.questionId) && a.selectedOption !== answeredMap.get(a.questionId)) {
-                            let hasSubsequentAnswered = false;
-                            for (let k = qIndex + 1; k < assignedIds.length; k++) {
-                                if (answeredMap.has(assignedIds[k])) {
-                                    hasSubsequentAnswered = true;
-                                    break;
-                                }
-                            }
-                            if (hasSubsequentAnswered) {
-                                return res.status(403).json({
-                                    error: 'Question navigation is locked. You cannot modify previous answers.'
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        const upsertPayload = answers.map(a => ({
-            attempt_id: attemptId,
-            question_id: a.questionId,
-            selected_option: a.selectedOption,
-            saved_at: new Date().toISOString(),
-        }));
-
-        const { error } = await supabase
-            .from('student_answers')
-            .upsert(upsertPayload, { onConflict: 'attempt_id, question_id' });
-
-        if (error) {
-            console.error('[saveAnswers] Supabase upsert error:', error);
-            return res.status(500).json({ error: 'Failed to save answers' });
-        }
-
-        return res.status(200).json({ success: true, saved: answers.length });
-
+        return res.status(200).json({ success: true, saved: outcome.saved });
     } catch (err) {
         console.error('[saveAnswers] Error:', err);
         return res.status(500).json({ error: 'Internal server error' });

@@ -1,5 +1,5 @@
 import { redisClient } from './redisClient';
-import { supabase } from './server';
+import { supabase } from './config/supabase';
 
 // Flush all pending answers for one attempt from Redis → Supabase immediately
 export const flushAttemptToSupabase = async (attemptId: string): Promise<void> => {

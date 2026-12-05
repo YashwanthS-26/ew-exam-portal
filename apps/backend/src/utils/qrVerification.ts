@@ -1,7 +1,12 @@
 import * as crypto from 'crypto';
+import { getQrVerificationSecret } from '../config/secrets';
 
-const RAW_SECRET = process.env.QR_VERIFICATION_SECRET || process.env.JWT_SECRET || 'super_secret_exam_key';
-const CRYPTO_KEY = crypto.createHash('sha256').update(`ew_shiken_qr_v1:${RAW_SECRET}`).digest();
+function getCryptoKey(): Buffer {
+    return crypto
+        .createHash('sha256')
+        .update(`ew_shiken_qr_v1:${getQrVerificationSecret()}`)
+        .digest();
+}
 
 export type QrVerificationState = 'NOT_REQUIRED' | 'PENDING' | 'SCANNED' | 'APPROVED' | 'REJECTED' | 'EXPIRED';
 
@@ -34,7 +39,7 @@ export function generateInvigilatorBearerToken(): {
  */
 export function encryptTokenForAdminCopy(rawToken: string): string {
     const iv = crypto.randomBytes(12);
-    const cipher = crypto.createCipheriv('aes-256-gcm', CRYPTO_KEY, iv);
+    const cipher = crypto.createCipheriv('aes-256-gcm', getCryptoKey(), iv);
     const encrypted = Buffer.concat([cipher.update(rawToken, 'utf8'), cipher.final()]);
     const tag = cipher.getAuthTag();
     return `${iv.toString('base64url')}.${tag.toString('base64url')}.${encrypted.toString('base64url')}`;
@@ -50,7 +55,7 @@ export function decryptTokenForAdminCopy(ciphertext: string): string | null {
         const iv = Buffer.from(parts[0], 'base64url');
         const tag = Buffer.from(parts[1], 'base64url');
         const enc = Buffer.from(parts[2], 'base64url');
-        const decipher = crypto.createDecipheriv('aes-256-gcm', CRYPTO_KEY, iv);
+        const decipher = crypto.createDecipheriv('aes-256-gcm', getCryptoKey(), iv);
         decipher.setAuthTag(tag);
         const decrypted = Buffer.concat([decipher.update(enc), decipher.final()]);
         return decrypted.toString('utf8');
@@ -77,7 +82,7 @@ export function deriveStudentQrToken(params: {
     tokenNonce: string;
 }): string {
     const mac = crypto
-        .createHmac('sha256', CRYPTO_KEY)
+        .createHmac('sha256', getCryptoKey())
         .update(`qr:${params.verificationId}:${params.attemptId}:${params.examId}:${params.tokenNonce}`)
         .digest('base64url');
     return `ewq1.${params.verificationId}.${mac}`;
@@ -139,7 +144,7 @@ export function verifyPresentedQrToken(
  */
 export function createSubscribeSignature(attemptId: string, verificationId: string): string {
     return crypto
-        .createHmac('sha256', CRYPTO_KEY)
+        .createHmac('sha256', getCryptoKey())
         .update(`sub:${attemptId}:${verificationId}`)
         .digest('base64url');
 }

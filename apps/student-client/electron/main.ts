@@ -5,6 +5,9 @@ import { exec, execSync } from 'child_process';
 let mainWindow: BrowserWindow | null = null;
 let isExamActive = false;
 let taskbarHidden = false;
+let quitSubmitted = false;
+let quitInProgress = false;
+let quitFallbackTimer: ReturnType<typeof setTimeout> | null = null;
 
 // Blocked processes
 const BLOCKED_PROCESSES = [
@@ -150,15 +153,54 @@ app.whenReady().then(() => {
     });
 });
 
-// Restore taskbar and quit cleanly
-app.on('before-quit', () => {
-    // Notify renderer so it can auto-submit if exam is active
+// Restore taskbar and wait briefly for renderer auto-submit when quitting during an active exam
+app.on('before-quit', (e) => {
+    if (!isExamActive || quitSubmitted) {
+        if (quitFallbackTimer) {
+            clearTimeout(quitFallbackTimer);
+            quitFallbackTimer = null;
+        }
+        showTaskbar();
+        globalShortcut.unregisterAll();
+        return;
+    }
+
+    e.preventDefault();
+    if (quitInProgress) return;
+    quitInProgress = true;
+
+    const finalizeQuit = () => {
+        if (quitFallbackTimer) {
+            clearTimeout(quitFallbackTimer);
+            quitFallbackTimer = null;
+        }
+        quitSubmitted = true;
+        isExamActive = false;
+        showTaskbar();
+        globalShortcut.unregisterAll();
+        app.quit();
+    };
+
     if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('before-quit');
-        // Give renderer 1.5s to submit before actually quitting
+        // Bounded safety timeout so OS shutdown or network outage never causes an infinite quit loop
+        quitFallbackTimer = setTimeout(finalizeQuit, 6500);
+    } else {
+        finalizeQuit();
     }
+});
+
+ipcMain.on('before-quit-done', () => {
+    if (quitFallbackTimer) {
+        clearTimeout(quitFallbackTimer);
+        quitFallbackTimer = null;
+    }
+    quitSubmitted = true;
+    isExamActive = false;
+    quitInProgress = false;
     showTaskbar();
     globalShortcut.unregisterAll();
+    app.quit();
 });
 
 app.on('window-all-closed', () => {

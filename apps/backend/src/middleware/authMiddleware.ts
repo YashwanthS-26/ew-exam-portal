@@ -1,7 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
-
-const JWT_SECRET = process.env.JWT_SECRET || 'super_secret_exam_key';
+import { getJwtSecret } from '../config/secrets';
 
 export const authMiddleware = (req: Request, res: Response, next: NextFunction): void => {
     const authHeader = req.headers.authorization;
@@ -20,7 +19,7 @@ export const authMiddleware = (req: Request, res: Response, next: NextFunction):
     }
 
     try {
-        const decoded = jwt.verify(token, JWT_SECRET) as unknown as { id: string; email: string; role: string };
+        const decoded = jwt.verify(token, getJwtSecret()) as unknown as { id: string; email: string; role: string };
         (req as any).user = decoded;
         next();
     } catch (err) {

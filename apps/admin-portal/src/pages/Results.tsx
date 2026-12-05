@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import api from '../lib/api';
@@ -42,22 +42,34 @@ export default function Results({ preSelectedExamId }: ResultsProps) {
             return data as any[];
         },
         enabled: true,
-        refetchInterval: 10000,
+        refetchInterval: 30000,
     });
 
-    // Listen for real-time submissions
+    const refetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    // Coalesce burst real-time submissions (e.g. 100 simultaneous ends) into one debounced refetch
     useEffect(() => {
         const socket = socketService.connect();
         if (!socket) return;
 
         socket.emit('admin_join');
 
-        socket.on('student_submitted', () => {
-            refetch();
-        });
+        const handleSubmitted = () => {
+            if (refetchTimerRef.current) return;
+            refetchTimerRef.current = setTimeout(() => {
+                refetchTimerRef.current = null;
+                refetch();
+            }, 1500);
+        };
+
+        socket.on('student_submitted', handleSubmitted);
 
         return () => {
-            socket.off('student_submitted');
+            if (refetchTimerRef.current) {
+                clearTimeout(refetchTimerRef.current);
+                refetchTimerRef.current = null;
+            }
+            socket.off('student_submitted', handleSubmitted);
         };
     }, [refetch]);
 

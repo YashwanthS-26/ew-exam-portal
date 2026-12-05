@@ -2,7 +2,7 @@ import { Request, Response } from 'express';
 import bcrypt from 'bcryptjs';
 import * as jwt from 'jsonwebtoken';
 import { supabase } from '../config/supabase';
-const JWT_SECRET = process.env.JWT_SECRET || 'super_secret_exam_key';
+import { getJwtSecret } from '../config/secrets';
 
 export const loginAdmin = async (req: Request, res: Response) => {
     try {
@@ -34,7 +34,7 @@ export const loginAdmin = async (req: Request, res: Response) => {
         // Generate Token
         const token = jwt.sign(
             { id: user.id, email: user.email, role: user.role },
-            JWT_SECRET,
+            getJwtSecret(),
             { expiresIn: '24h' }
         );
 

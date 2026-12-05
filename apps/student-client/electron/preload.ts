@@ -32,6 +32,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
     onBeforeQuit: (callback: () => void) => {
         ipcRenderer.on('before-quit', () => callback());
     },
+    notifyBeforeQuitDone: () => {
+        ipcRenderer.send('before-quit-done');
+    },
     removeBeforeQuitListener: () => {
         ipcRenderer.removeAllListeners('before-quit');
     },

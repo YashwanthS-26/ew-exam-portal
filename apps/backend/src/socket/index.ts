@@ -1,15 +1,76 @@
 import { Server, Socket } from 'socket.io';
+import * as jwt from 'jsonwebtoken';
 import { supabase } from '../config/supabase';
-import { evaluateExam } from '../controllers/evaluationController';
-import { flushAttemptToSupabase } from '../redisSyncWorker';
+import { getJwtSecret } from '../config/secrets';
+import { finalizeAndSubmitAttempt } from '../controllers/evaluationController';
 import { validateAppVersion } from '../config/version';
 import { verifySubscribeSignature } from '../utils/qrVerification';
 
+const TERMINAL_ATTEMPT_STATUSES = new Set([
+    'SUBMITTED',
+    'FORCE_SUBMITTED',
+    'AUTO_SUBMITTED',
+    'ENDED_BY_ADMIN',
+]);
+
+export interface LiveStudentEntry {
+    attemptId: string;
+    name: string;
+    rollNumber: string;
+    socketId: string;
+    joinedAt: string;
+    status: string;
+    verificationStatus?: string;
+    answered: number;
+    answeredQuestionIds?: Set<string>;
+    reasonLabel?: string;
+}
+
+export interface LiveExamEntry {
+    examId: string;
+    examCode: string;
+    startedAt: string;
+    answersHydratedAt?: number;
+    students: Map<string, LiveStudentEntry>;
+}
+
 // Track active exams and connected students in memory for speed
 // Keyed by examId
-export const liveExams: Map<string, { examId: string; examCode: string; startedAt: string; students: Map<string, any> }> = new Map();
+export const liveExams: Map<string, LiveExamEntry> = new Map();
 
 let ioInstance: Server | null = null;
+
+const getReasonLabel = (reason?: string | null): string | undefined => {
+    if (!reason || reason === 'normal') return undefined;
+    if (reason === 'network_lost') return 'Network Lost';
+    if (reason === 'app_closed') return 'App Closed';
+    if (reason === 'timeout') return 'Time Expired';
+    return reason;
+};
+
+/**
+ * Bounded-concurrency runner for database-heavy bulk termination.
+ */
+async function runWithConcurrency<T>(
+    items: readonly T[],
+    concurrency: number,
+    worker: (item: T) => Promise<void>
+): Promise<void> {
+    if (items.length === 0) return;
+    let index = 0;
+    const limit = Math.max(1, Math.min(concurrency, items.length));
+    const workers = Array.from({ length: limit }, async () => {
+        while (index < items.length) {
+            const current = items[index++];
+            try {
+                await worker(current);
+            } catch (err) {
+                console.error('[CONCURRENCY_WORKER] Task failed cleanly:', err);
+            }
+        }
+    });
+    await Promise.all(workers);
+}
 
 export const emitQrStatusToAttempt = (
     attemptId: string,
@@ -19,6 +80,8 @@ export const emitQrStatusToAttempt = (
         status: string;
         scannedAt?: string | null;
         decidedAt?: string | null;
+        qrToken?: string | null;
+        expiresAt?: string | null;
     }
 ) => {
     ioInstance?.to(`qr_attempt:${attemptId}`).emit('qr:status', payload);
@@ -45,34 +108,142 @@ export const isAttemptQrSocketConnected = (attemptId: string): boolean => {
     return Boolean(room && room.size > 0);
 };
 
+/**
+ * Keeps in-memory monitoring progress accurate directly from HTTP saveAnswers
+ * so getLiveMonitoring doesn't have to pull every student_answers row every 4s.
+ */
+export const updateLiveStudentAnswers = (
+    examId: string,
+    attemptId: string,
+    answers: { questionId: string; selectedOption: string | null }[]
+) => {
+    const exam = liveExams.get(examId);
+    if (!exam) return;
+    const student = exam.students.get(attemptId);
+    if (!student) return;
+
+    if (student.answeredQuestionIds) {
+        for (const a of answers) {
+            if (a.selectedOption !== null && a.selectedOption !== undefined && a.selectedOption !== '') {
+                student.answeredQuestionIds.add(a.questionId);
+            } else {
+                student.answeredQuestionIds.delete(a.questionId);
+            }
+        }
+        student.answered = student.answeredQuestionIds.size;
+    } else {
+        const nonNullCount = answers.filter(a => a.selectedOption !== null && a.selectedOption !== '').length;
+        student.answered = Math.max(student.answered || 0, nonNullCount);
+    }
+
+    ioInstance?.to(`monitor:${examId}`).emit('student_progress', {
+        attemptId,
+        answered: student.answered,
+    });
+};
+
+/**
+ * Unified admin broadcast invoked when an attempt finishes evaluation via either
+ * Socket.IO, HTTP fallback, force_submit, or exam:end.
+ */
+export const emitAttemptSubmittedToAdmins = (params: {
+    attemptId: string;
+    examId: string;
+    reason?: string;
+}) => {
+    const reason = params.reason || 'normal';
+    const label = getReasonLabel(reason) || 'Normal';
+    const exam = liveExams.get(params.examId);
+
+    if (exam) {
+        const student = exam.students.get(params.attemptId);
+        if (student) {
+            student.status = 'SUBMITTED';
+            student.reasonLabel = reason !== 'normal' ? label : undefined;
+        }
+    }
+
+    ioInstance?.to('admin_room').emit('student_submitted', {
+        attemptId: params.attemptId,
+        examId: params.examId,
+        examCode: exam?.examCode,
+        reason,
+        reasonLabel: label,
+    });
+    ioInstance?.to(`monitor:${params.examId}`).emit('student_update', {
+        attemptId: params.attemptId,
+        status: 'SUBMITTED',
+        reason,
+        reasonLabel: reason !== 'normal' ? label : undefined,
+    });
+};
+
+const requireAdminSocket = (socket: Socket, eventName: string): boolean => {
+    if (socket.data?.isAdmin) return true;
+    console.warn(`[SOCKET_AUTH] Blocked unauthorized admin event "${eventName}" from socket ${socket.id}`);
+    socket.emit('admin_auth_error', { error: 'Unauthorized: Admin authentication required.' });
+    return false;
+};
+
 export const setupSocketHandlers = (io: Server) => {
     ioInstance = io;
+
+    // Authenticate admin sockets via handshake JWT without blocking student/QR clients
+    io.use((socket, next) => {
+        try {
+            const authToken = socket.handshake.auth?.token;
+            const headerAuth = socket.handshake.headers?.authorization;
+            const bearerToken =
+                typeof authToken === 'string' && authToken.trim()
+                    ? authToken.trim()
+                    : typeof headerAuth === 'string' && headerAuth.startsWith('Bearer ')
+                        ? headerAuth.slice(7).trim()
+                        : '';
+
+            if (bearerToken) {
+                const decoded = jwt.verify(bearerToken, getJwtSecret()) as unknown as {
+                    id: string;
+                    email: string;
+                    role: string;
+                };
+                socket.data.isAdmin = true;
+                socket.data.adminUser = decoded;
+            } else {
+                socket.data.isAdmin = false;
+            }
+        } catch {
+            socket.data.isAdmin = false;
+        }
+        next();
+    });
+
     io.on('connection', (socket: Socket) => {
-        console.log(`Client connected: ${socket.id}`);
+        console.log(`Client connected: ${socket.id} (admin=${Boolean(socket.data?.isAdmin)})`);
 
         // ─── ADMIN ───────────────────────────────────────────────────────────
         socket.on('admin_join', () => {
+            if (!requireAdminSocket(socket, 'admin_join')) return;
             socket.join('admin_room');
-            // Send current live snapshot
             const snapshot = Array.from(liveExams.values()).map(e => ({
                 examId: e.examId,
                 examCode: e.examCode,
                 startedAt: e.startedAt,
                 studentCount: e.students.size,
-                students: Array.from(e.students.values()),
+                students: Array.from(e.students.values()).map(({ answeredQuestionIds: _ids, ...rest }) => rest),
             }));
             socket.emit('live_snapshot', snapshot);
         });
 
         // Admin joins a specific exam room for live monitoring
         socket.on('admin_monitor_exam', async (payload: { examId: string }) => {
+            if (!requireAdminSocket(socket, 'admin_monitor_exam')) return;
             if (!payload?.examId) return;
             socket.join(`monitor:${payload.examId}`);
             let exam = liveExams.get(payload.examId);
-            
+
             // If backend restarted or exam not in memory, hydrate from DB
             if (!exam) {
-                const { data: dbExam } = await supabase.from('exams').select('exam_code, start_time, status').eq('id', payload.examId).single();
+                const { data: dbExam } = await supabase.from('exams').select('exam_code, start_time, status').eq('id', payload.examId).maybeSingle();
                 if (dbExam) {
                     exam = {
                         examId: payload.examId,
@@ -84,7 +255,7 @@ export const setupSocketHandlers = (io: Server) => {
                 }
             }
 
-            // Always sync latest attempts and answers from DB
+            // Always sync latest attempts and answers from DB when monitor connects
             let { data: attempts, error: attError } = await supabase.from('student_attempts')
                 .select('id, student_name, roll_number, socket_id, join_time, created_at, status, submit_reason, verification_status')
                 .eq('exam_id', payload.examId);
@@ -95,45 +266,52 @@ export const setupSocketHandlers = (io: Server) => {
                 attempts = retry.data as any;
                 attError = retry.error;
             }
-                
+
             if (attError) {
                 console.error('Error fetching student attempts for live monitor:', attError);
             }
 
             if (attempts && exam) {
                 const attemptIds = attempts.map(a => a.id);
-                const answerCounts: Record<string, number> = {};
+                const answerSets = new Map<string, Set<string>>();
                 if (attemptIds.length > 0) {
                     const { data: ansData } = await supabase
                         .from('student_answers')
-                        .select('attempt_id')
+                        .select('attempt_id, question_id')
                         .in('attempt_id', attemptIds)
                         .not('selected_option', 'is', null);
 
                     if (ansData) {
                         for (const ans of ansData) {
-                            answerCounts[ans.attempt_id] = (answerCounts[ans.attempt_id] || 0) + 1;
+                            let set = answerSets.get(ans.attempt_id);
+                            if (!set) {
+                                set = new Set<string>();
+                                answerSets.set(ans.attempt_id, set);
+                            }
+                            if (ans.question_id) set.add(ans.question_id);
                         }
                     }
+                    exam.answersHydratedAt = Date.now();
                 }
 
                 for (const a of attempts) {
                     const memStudent = exam.students.get(a.id);
-                    const label = a.submit_reason === 'network_lost' ? 'Network Lost' :
-                              a.submit_reason === 'app_closed' ? 'App Closed' :
-                              a.submit_reason === 'timeout' ? 'Time Expired' : 
-                              (a.submit_reason && a.submit_reason !== 'normal' ? a.submit_reason : undefined);
-                              
+                    const dbSet = answerSets.get(a.id);
+                    const mergedStatus = TERMINAL_ATTEMPT_STATUSES.has(a.status)
+                        ? a.status
+                        : (memStudent?.status && TERMINAL_ATTEMPT_STATUSES.has(memStudent.status) ? memStudent.status : a.status);
+
                     exam.students.set(a.id, {
                         attemptId: a.id,
                         name: a.student_name,
                         rollNumber: a.roll_number,
                         socketId: memStudent?.socketId || a.socket_id,
                         joinedAt: a.join_time || a.created_at,
-                        status: memStudent?.status || a.status,
+                        status: mergedStatus,
                         verificationStatus: memStudent?.verificationStatus || (a as any).verification_status || 'NOT_REQUIRED',
-                        answered: Math.max(answerCounts[a.id] || 0, memStudent?.answered || 0),
-                        reasonLabel: label
+                        answered: Math.max(dbSet?.size || 0, memStudent?.answered || 0),
+                        answeredQuestionIds: memStudent?.answeredQuestionIds || dbSet,
+                        reasonLabel: getReasonLabel(a.submit_reason),
                     });
                 }
             }
@@ -143,40 +321,37 @@ export const setupSocketHandlers = (io: Server) => {
                     examCode: exam.examCode,
                     examId: exam.examId,
                     startedAt: exam.startedAt,
-                    students: Array.from(exam.students.values()),
+                    students: Array.from(exam.students.values()).map(({ answeredQuestionIds: _ids, ...rest }) => rest),
                 });
             }
         });
 
         // Admin starts an exam
         socket.on('exam:start', async (payload: { examId: string; examCode?: string }) => {
-            const { examId } = payload;
-            
-            // Look up examCode from db if not passed
+            if (!requireAdminSocket(socket, 'exam:start')) return;
+            const examId = payload?.examId;
+            if (!examId) return;
+
             let examCode = payload.examCode;
             if (!examCode) {
-                const { data } = await supabase.from('exams').select('exam_code').eq('id', examId).single();
+                const { data } = await supabase.from('exams').select('exam_code').eq('id', examId).maybeSingle();
                 examCode = data?.exam_code || 'UNKNOWN';
             }
-            
+
             const startTimeISO = new Date().toISOString();
-            // Update DB
             await supabase.from('exams')
                 .update({ status: 'ACTIVE', start_time: startTimeISO })
                 .eq('id', examId);
 
-            // Register in live map
             liveExams.set(examId, {
                 examId,
                 examCode: examCode as string,
                 startedAt: startTimeISO,
+                answersHydratedAt: Date.now(),
                 students: new Map(),
             });
 
-            // Broadcast to all students waiting in exam room
             io.to(`exam:${examId}`).emit('exam:started', { examId, startedAt: startTimeISO });
-
-            // Notify all admins
             io.to('admin_room').emit('admin:exam_started', {
                 examId,
                 examCode,
@@ -186,53 +361,119 @@ export const setupSocketHandlers = (io: Server) => {
             console.log(`Exam ${examCode} (ID: ${examId}) started by admin at ${startTimeISO}`);
         });
 
-        // Admin ends exam for all
+        // Admin ends exam for all — DB is authoritative source of truth with bounded concurrency
         socket.on('exam:end', async (payload: { examId: string }) => {
-            const { examId } = payload;
+            if (!requireAdminSocket(socket, 'exam:end')) return;
+            const examId = payload?.examId;
+            if (!examId) return;
 
-            // Force submit all pending attempts - flush Redis first to ensure all answers are saved
-            const exam = liveExams.get(examId);
-            if (exam) {
-                for (const [, student] of exam.students) {
-                    if (student.status === 'IN_PROGRESS' && student.attemptId) {
-                        await flushAttemptToSupabase(student.attemptId);
-                        await evaluateExam(student.attemptId);
-                    }
-                }
+            const existingLive = liveExams.get(examId);
+            let examCode = existingLive?.examCode;
+            if (!examCode) {
+                const { data: ex } = await supabase.from('exams').select('exam_code').eq('id', examId).maybeSingle();
+                examCode = ex?.exam_code;
             }
 
-            // Update DB
+            // 1. Mark exam ENDED in DB first so no new joins/QR starts can occur
             await supabase.from('exams').update({ status: 'ENDED' }).eq('id', examId);
 
-            // Notify all students in room to auto-submit & notify any QR-waiting students
+            // 2. Notify connected students to push final local answers immediately & terminate QR waiting screens
             io.to(`exam:${examId}`).emit('force_submit');
             emitQrExamEnded(examId);
 
-            // Clean up live map
-            liveExams.delete(examId);
+            // 3. Query DB for all unfinished attempts (resilient across server restarts & disconnects)
+            const { data: unfinishedAttempts, error: fetchErr } = await supabase
+                .from('student_attempts')
+                .select('id, status, socket_id, start_time')
+                .eq('exam_id', examId)
+                .in('status', ['WAITING', 'IN_PROGRESS', 'DISCONNECTED']);
+
+            if (fetchErr) {
+                console.error(`[EXAM_END] Error querying attempts for exam ${examId}:`, fetchErr);
+            }
+
+            const unstartedQrWaiters = (unfinishedAttempts || []).filter(
+                a => a.status === 'WAITING' && !a.start_time
+            );
+            const offlineOrDisconnected = (unfinishedAttempts || []).filter(a => {
+                if (a.status === 'WAITING' && !a.start_time) return false;
+                const isSocketOnline = Boolean(a.socket_id && io.sockets.sockets.has(a.socket_id));
+                return a.status === 'DISCONNECTED' || !isSocketOnline;
+            });
+
+            // Mark unstarted QR-waiting students ended without creating empty exam scores
+            if (unstartedQrWaiters.length > 0) {
+                await supabase
+                    .from('student_attempts')
+                    .update({ status: 'ENDED_BY_ADMIN', submit_reason: 'exam_ended' })
+                    .in('id', unstartedQrWaiters.map(a => a.id))
+                    .eq('status', 'WAITING');
+            }
+
+            // 4. Immediately evaluate offline/disconnected attempts with bounded concurrency (5)
+            await runWithConcurrency(offlineOrDisconnected, 5, async (att) => {
+                await finalizeAndSubmitAttempt({
+                    attemptId: att.id,
+                    examId,
+                    reason: 'timeout',
+                });
+            });
+
+            // 5. Follow-up DB sweep after 3s grace period so online clients can flush final answers first,
+            // guaranteeing 100% of remaining attempts are evaluated cleanly even if a client failed to submit.
+            const sweepTimer = setTimeout(async () => {
+                try {
+                    const { data: remaining } = await supabase
+                        .from('student_attempts')
+                        .select('id, status, start_time')
+                        .eq('exam_id', examId)
+                        .in('status', ['IN_PROGRESS', 'DISCONNECTED', 'WAITING']);
+
+                    const toFinalize = (remaining || []).filter(
+                        a => !(a.status === 'WAITING' && !a.start_time)
+                    );
+
+                    await runWithConcurrency(toFinalize, 5, async (att) => {
+                        await finalizeAndSubmitAttempt({
+                            attemptId: att.id,
+                            examId,
+                            reason: 'timeout',
+                        });
+                    });
+                } catch (err) {
+                    console.error(`[EXAM_END_SWEEP] Final sweep error for exam ${examId}:`, err);
+                } finally {
+                    liveExams.delete(examId);
+                }
+            }, 3000);
+            sweepTimer.unref();
 
             // Notify admins
-            io.to('admin_room').emit('admin:exam_ended', { examId, examCode: exam?.examCode });
+            io.to('admin_room').emit('admin:exam_ended', { examId, examCode });
         });
 
         // Admin force-submits a specific student
         socket.on('force_submit', async (payload: { attemptId: string; socketId: string; examId: string }) => {
-            await flushAttemptToSupabase(payload.attemptId);
-            await evaluateExam(payload.attemptId);
+            if (!requireAdminSocket(socket, 'force_submit')) return;
+            if (!payload?.attemptId) return;
+
+            await finalizeAndSubmitAttempt({
+                attemptId: payload.attemptId,
+                examId: payload.examId,
+                reason: 'normal',
+            });
             if (payload.socketId) {
                 io.to(payload.socketId).emit('force_submit');
             }
-            // Update student status in live map
-            const exam = liveExams.get(payload.examId);
-            if (exam) {
-                const student = exam.students.get(payload.attemptId);
-                if (student) student.status = 'SUBMITTED';
-            }
-            io.to(`monitor:${payload.examId}`).emit('student_update', { attemptId: payload.attemptId, status: 'SUBMITTED' });
         });
 
         socket.on('end_student', async (payload: { attemptId: string; socketId: string; examId: string }) => {
-            await supabase.from('student_attempts').update({ status: 'ENDED_BY_ADMIN' }).eq('id', payload.attemptId);
+            if (!requireAdminSocket(socket, 'end_student')) return;
+            if (!payload?.attemptId) return;
+            await supabase
+                .from('student_attempts')
+                .update({ status: 'ENDED_BY_ADMIN' })
+                .eq('id', payload.attemptId);
             if (payload.socketId) {
                 io.to(payload.socketId).emit('end_student');
             }
@@ -242,6 +483,8 @@ export const setupSocketHandlers = (io: Server) => {
         });
 
         socket.on('restart_student', async (payload: { attemptId: string; socketId: string; examId: string }) => {
+            if (!requireAdminSocket(socket, 'restart_student')) return;
+            if (!payload?.attemptId) return;
             const { error: restartErr } = await supabase
                 .from('student_attempts')
                 .update({
@@ -258,18 +501,25 @@ export const setupSocketHandlers = (io: Server) => {
                     .eq('id', payload.attemptId);
             }
             await supabase.from('student_answers').delete().eq('attempt_id', payload.attemptId);
+            await supabase.from('results').delete().eq('attempt_id', payload.attemptId);
             if (payload.socketId) {
                 io.to(payload.socketId).emit('restart_student');
             }
             const exam = liveExams.get(payload.examId);
             if (exam) {
                 const student = exam.students.get(payload.attemptId);
-                if (student) student.status = 'WAITING';
+                if (student) {
+                    student.status = 'WAITING';
+                    student.answered = 0;
+                    student.answeredQuestionIds?.clear();
+                }
             }
             io.to(`monitor:${payload.examId}`).emit('student_update', { attemptId: payload.attemptId, status: 'WAITING' });
         });
 
         socket.on('announcement', (payload: { examId: string; message: string }) => {
+            if (!requireAdminSocket(socket, 'announcement')) return;
+            if (!payload?.examId || !payload?.message) return;
             io.to(`exam:${payload.examId}`).emit('announcement', payload.message);
         });
 
@@ -332,86 +582,161 @@ export const setupSocketHandlers = (io: Server) => {
             if (!versionCheck.valid) {
                 socket.emit('version_error', {
                     error: 'Application Update Required',
-                    details: `Your application version is outdated or not supported for this examination. Required version: ${versionCheck.requiredVersion}. Installed version: ${versionCheck.clientVersion}.`
+                    details: `Your application version is outdated or not supported for this examination. Required version: ${versionCheck.requiredVersion}. Installed version: ${versionCheck.clientVersion}.`,
                 });
                 socket.disconnect(true);
                 return;
             }
 
-            // Defense-in-depth: block unapproved socket joins if QR verification is enabled
-            const { data: examCheck } = await supabase
-                .from('exams')
-                .select('qr_verification_enabled')
-                .eq('id', payload.examId)
-                .maybeSingle();
-            if (examCheck?.qr_verification_enabled) {
-                const { data: attCheck } = await supabase
-                    .from('student_attempts')
-                    .select('verification_status')
-                    .eq('id', payload.attemptId)
-                    .maybeSingle();
-                if (!attCheck || attCheck.verification_status !== 'APPROVED') {
-                    socket.emit('end_student');
-                    socket.disconnect(true);
-                    return;
-                }
+            if (!payload?.examId || !payload?.attemptId) {
+                socket.emit('end_student');
+                socket.disconnect(true);
+                return;
             }
 
+            // Combined metadata verification: exam existence + QR gate + attempt terminal state + isolation check
+            let { data: examMeta, error: examMetaErr } = await supabase
+                .from('exams')
+                .select('id, exam_code, start_time, status, qr_verification_enabled')
+                .eq('id', payload.examId)
+                .maybeSingle();
+            if (examMetaErr && examMetaErr.code === '42703') {
+                const retry = await supabase
+                    .from('exams')
+                    .select('id, exam_code, start_time, status')
+                    .eq('id', payload.examId)
+                    .maybeSingle();
+                examMeta = retry.data as any;
+            }
+
+            let { data: attemptRow, error: attRowErr } = await supabase
+                .from('student_attempts')
+                .select('id, exam_id, status, verification_status, student_name, roll_number, join_time, created_at')
+                .eq('id', payload.attemptId)
+                .maybeSingle();
+            if (attRowErr && attRowErr.code === '42703') {
+                const retry = await supabase
+                    .from('student_attempts')
+                    .select('id, exam_id, status, student_name, roll_number, join_time, created_at')
+                    .eq('id', payload.attemptId)
+                    .maybeSingle();
+                attemptRow = retry.data as any;
+            }
+
+            if (!examMeta || !attemptRow || attemptRow.exam_id !== payload.examId) {
+                socket.emit('end_student');
+                socket.disconnect(true);
+                return;
+            }
+
+            // Isolate QR check strictly to when qr_verification_enabled === true
+            if (Boolean((examMeta as any).qr_verification_enabled) && (attemptRow as any).verification_status !== 'APPROVED') {
+                socket.emit('end_student');
+                socket.disconnect(true);
+                return;
+            }
+
+            // Terminal attempts must NEVER be reactivated back to IN_PROGRESS
+            if (attemptRow.status === 'ENDED_BY_ADMIN') {
+                socket.emit('end_student');
+                socket.disconnect(true);
+                return;
+            }
+
+            if (TERMINAL_ATTEMPT_STATUSES.has(attemptRow.status)) {
+                const outcome = await finalizeAndSubmitAttempt({
+                    attemptId: attemptRow.id,
+                    examId: payload.examId,
+                    reason: 'normal',
+                });
+                socket.emit('exam_submitted', {
+                    success: true,
+                    alreadySubmitted: true,
+                    ...(outcome.showResultsToStudents
+                        ? {
+                            result: {
+                                score: outcome.score,
+                                correct: outcome.correct,
+                                incorrect: outcome.incorrect,
+                                skipped: outcome.skipped,
+                                totalMarks: outcome.totalMarks,
+                                percentage: outcome.percentage,
+                            },
+                        }
+                        : {}),
+                });
+                return;
+            }
+
+            // Bind attempt & exam identity to this socket for subsequent events
+            socket.data.attemptId = payload.attemptId;
+            socket.data.examId = payload.examId;
             socket.join(`exam:${payload.examId}`);
+
             await supabase.from('student_attempts')
                 .update({ socket_id: socket.id, status: 'IN_PROGRESS' })
-                .eq('id', payload.attemptId);
+                .eq('id', payload.attemptId)
+                .in('status', ['WAITING', 'IN_PROGRESS', 'DISCONNECTED']);
 
-            // Get accurate answered count from DB in case of reconnect
+            // Get accurate answered set from DB in case of reconnect
             const { data: ansData } = await supabase
                 .from('student_answers')
-                .select('id')
+                .select('question_id')
                 .eq('attempt_id', payload.attemptId)
                 .not('selected_option', 'is', null);
 
-            const answeredCount = ansData?.length || 0;
+            const answeredQuestionIds = new Set<string>(
+                (ansData || []).map(a => a.question_id).filter(Boolean)
+            );
+            const answeredCount = answeredQuestionIds.size;
 
-            const studentInfo = {
+            const studentInfo: LiveStudentEntry = {
                 attemptId: payload.attemptId,
-                name: payload.name,
-                rollNumber: payload.rollNumber,
+                name: attemptRow.student_name || payload.name,
+                rollNumber: attemptRow.roll_number || payload.rollNumber,
                 socketId: socket.id,
-                joinedAt: new Date().toISOString(),
+                joinedAt: attemptRow.join_time || attemptRow.created_at || new Date().toISOString(),
                 status: 'IN_PROGRESS',
                 answered: answeredCount,
+                answeredQuestionIds,
             };
 
-            // Update live map
             let exam = liveExams.get(payload.examId);
             if (!exam) {
-                const { data: dbExam } = await supabase.from('exams').select('exam_code, start_time').eq('id', payload.examId).single();
                 exam = {
                     examId: payload.examId,
-                    examCode: dbExam?.exam_code || 'UNKNOWN',
-                    startedAt: dbExam?.start_time || new Date().toISOString(),
+                    examCode: examMeta.exam_code || 'UNKNOWN',
+                    startedAt: examMeta.start_time || new Date().toISOString(),
                     students: new Map(),
                 };
                 liveExams.set(payload.examId, exam);
             }
             exam.students.set(payload.attemptId, studentInfo);
 
-            // Notify admins
-            io.to('admin_room').emit('student_connected', { ...studentInfo, examId: payload.examId, examCode: exam?.examCode });
-            io.to(`monitor:${payload.examId}`).emit('student_joined', studentInfo);
+            const { answeredQuestionIds: _ids, ...publicStudentInfo } = studentInfo;
+            io.to('admin_room').emit('student_connected', {
+                ...publicStudentInfo,
+                examId: payload.examId,
+                examCode: exam.examCode,
+            });
+            io.to(`monitor:${payload.examId}`).emit('student_joined', publicStudentInfo);
         });
 
-        socket.on('sync_batch', async (payload: { attemptId: string; examId: string; answers: { questionId: string; selectedOption: string | null }[] }, callback: (err: any, res?: any) => void) => {
-            // sync_batch is now MONITORING ONLY — HTTP POST /api/attempts/:id/answers is the guaranteed save path.
-            // This event only updates the live monitoring dashboard answered-count.
+        socket.on('sync_batch', async (payload: { attemptId: string; examId: string; answers: { questionId: string; selectedOption: string | null }[] }, callback?: (err: any, res?: any) => void) => {
             try {
                 if (callback) {
                     callback(null, { success: true });
                 }
 
-                if (payload.examId && payload.answers) {
+                if (!payload?.attemptId || !payload?.examId) return;
+                if (socket.data.attemptId && socket.data.attemptId !== payload.attemptId) {
+                    return; // Isolate socket to its own bound attempt
+                }
+
+                if (Array.isArray(payload.answers)) {
                     let exam = liveExams.get(payload.examId);
                     if (!exam) {
-                        const { data: dbExam } = await supabase.from('exams').select('exam_code, start_time').eq('id', payload.examId).single();
+                        const { data: dbExam } = await supabase.from('exams').select('exam_code, start_time').eq('id', payload.examId).maybeSingle();
                         exam = {
                             examId: payload.examId,
                             examCode: dbExam?.exam_code || 'UNKNOWN',
@@ -420,101 +745,93 @@ export const setupSocketHandlers = (io: Server) => {
                         };
                         liveExams.set(payload.examId, exam);
                     }
-                    if (exam) {
-                        let student = exam.students.get(payload.attemptId);
-                        if (!student) {
-                            const { data: att } = await supabase.from('student_attempts').select('student_name, roll_number, socket_id, join_time, created_at, status').eq('id', payload.attemptId).single();
-                            if (att) {
-                                student = {
-                                    attemptId: payload.attemptId,
-                                    name: att.student_name,
-                                    rollNumber: att.roll_number,
-                                    socketId: att.socket_id || socket.id,
-                                    joinedAt: att.join_time || att.created_at,
-                                    status: att.status,
-                                    answered: 0
-                                };
-                                exam.students.set(payload.attemptId, student);
-                            }
+
+                    let student = exam.students.get(payload.attemptId);
+                    if (!student) {
+                        const { data: att } = await supabase
+                            .from('student_attempts')
+                            .select('student_name, roll_number, socket_id, join_time, created_at, status')
+                            .eq('id', payload.attemptId)
+                            .maybeSingle();
+                        if (att) {
+                            student = {
+                                attemptId: payload.attemptId,
+                                name: att.student_name,
+                                rollNumber: att.roll_number,
+                                socketId: att.socket_id || socket.id,
+                                joinedAt: att.join_time || att.created_at,
+                                status: att.status,
+                                answered: 0,
+                                answeredQuestionIds: new Set<string>(),
+                            };
+                            exam.students.set(payload.attemptId, student);
                         }
-                        if (student) {
+                    }
+
+                    if (student) {
+                        if (student.answeredQuestionIds) {
+                            for (const a of payload.answers) {
+                                if (a.selectedOption !== null && a.selectedOption !== undefined && a.selectedOption !== '') {
+                                    student.answeredQuestionIds.add(a.questionId);
+                                } else {
+                                    student.answeredQuestionIds.delete(a.questionId);
+                                }
+                            }
+                            student.answered = student.answeredQuestionIds.size;
+                        } else {
                             const nonNullCount = payload.answers.filter(a => a.selectedOption !== null).length;
                             student.answered = Math.max(student.answered || 0, nonNullCount);
                         }
                     }
+
                     io.to(`monitor:${payload.examId}`).emit('student_progress', {
                         attemptId: payload.attemptId,
-                        answered: exam?.students.get(payload.attemptId)?.answered ?? 0,
+                        answered: exam.students.get(payload.attemptId)?.answered ?? 0,
                     });
                 }
             } catch (err) {
                 console.error('sync_batch error:', err);
-                if (callback) callback(null, { success: true }); // never fail the client
+                if (callback) callback(null, { success: true });
             }
         });
 
-
         socket.on('submit_exam', async (payload: { attemptId: string; examId: string; reason?: string }) => {
-            const reason = payload.reason || 'normal';
-            // Flush any pending Redis answers BEFORE scoring to ensure all answers are counted
-            await flushAttemptToSupabase(payload.attemptId);
-            const result = await evaluateExam(payload.attemptId, reason);
-
-            if (!result.success && reason === 'normal') {
-                socket.emit('exam_submission_failed', { error: result.error || 'Submission failed' });
+            if (!payload?.attemptId) return;
+            if (socket.data.attemptId && socket.data.attemptId !== payload.attemptId) {
+                socket.emit('exam_submission_failed', { error: 'Attempt mismatch' });
                 return;
             }
 
-            // Store submit reason and ensure status is explicitly SUBMITTED
-            await supabase.from('student_attempts')
-                .update({ 
-                    status: 'SUBMITTED', 
-                    submission_time: new Date().toISOString(),
-                    submit_reason: reason 
-                })
-                .eq('id', payload.attemptId);
+            const reason = payload.reason || 'normal';
+            const outcome = await finalizeAndSubmitAttempt({
+                attemptId: payload.attemptId,
+                examId: payload.examId,
+                reason,
+            });
 
-            socket.emit('exam_submitted', { success: true, result });
-
-            // Update live map
-            let exam = liveExams.get(payload.examId);
-            if (!exam) {
-                const { data: dbExam } = await supabase.from('exams').select('exam_code, start_time').eq('id', payload.examId).single();
-                exam = {
-                    examId: payload.examId,
-                    examCode: dbExam?.exam_code || 'UNKNOWN',
-                    startedAt: dbExam?.start_time || new Date().toISOString(),
-                    students: new Map(),
-                };
-                liveExams.set(payload.examId, exam);
+            if (!outcome.success) {
+                socket.emit('exam_submission_failed', {
+                    error: typeof outcome.error === 'string' ? outcome.error : 'Submission failed',
+                });
+                return;
             }
-            if (exam) {
-                let student = exam.students.get(payload.attemptId);
-                if (!student) {
-                    const { data: att } = await supabase.from('student_attempts').select('student_name, roll_number, socket_id, join_time, created_at').eq('id', payload.attemptId).single();
-                    if (att) {
-                        student = {
-                            attemptId: payload.attemptId,
-                            name: att.student_name,
-                            rollNumber: att.roll_number,
-                            socketId: att.socket_id || socket.id,
-                            joinedAt: att.join_time || att.created_at,
-                            status: 'SUBMITTED',
-                            answered: 0
-                        };
-                        exam.students.set(payload.attemptId, student);
-                    }
-                } else {
-                    student.status = 'SUBMITTED';
+
+            const clientResult = outcome.showResultsToStudents
+                ? {
+                    score: outcome.score,
+                    correct: outcome.correct,
+                    incorrect: outcome.incorrect,
+                    skipped: outcome.skipped,
+                    totalMarks: outcome.totalMarks,
+                    percentage: outcome.percentage,
                 }
-            }
+                : undefined;
 
-            // Notify admins with reason
-            const label = reason === 'network_lost' ? 'Network Lost' :
-                          reason === 'app_closed' ? 'App Closed' :
-                          reason === 'timeout' ? 'Time Expired' : 'Normal';
-            io.to('admin_room').emit('student_submitted', { attemptId: payload.attemptId, examId: payload.examId, examCode: exam?.examCode, reason, reasonLabel: label });
-            io.to(`monitor:${payload.examId}`).emit('student_update', { attemptId: payload.attemptId, status: 'SUBMITTED', reason, reasonLabel: label });
+            socket.emit('exam_submitted', {
+                success: true,
+                alreadySubmitted: Boolean(outcome.alreadyEvaluated),
+                ...(clientResult ? { result: clientResult } : {}),
+            });
         });
 
         socket.on('heartbeat', () => {
@@ -523,19 +840,27 @@ export const setupSocketHandlers = (io: Server) => {
 
         socket.on('disconnect', async () => {
             console.log(`Client disconnected: ${socket.id}`);
-            const { data } = await supabase.from('student_attempts').select('id, exam_id, status').eq('socket_id', socket.id).single();
-            if (data && !['SUBMITTED', 'FORCE_SUBMITTED', 'AUTO_SUBMITTED', 'ENDED_BY_ADMIN'].includes(data.status)) {
-                await supabase.from('student_attempts').update({ status: 'DISCONNECTED' }).eq('id', data.id);
+            const { data } = await supabase
+                .from('student_attempts')
+                .select('id, exam_id, status')
+                .eq('socket_id', socket.id)
+                .maybeSingle();
+
+            if (data && !TERMINAL_ATTEMPT_STATUSES.has(data.status)) {
+                await supabase
+                    .from('student_attempts')
+                    .update({ status: 'DISCONNECTED' })
+                    .eq('id', data.id)
+                    .in('status', ['WAITING', 'IN_PROGRESS']);
+
                 io.to('admin_room').emit('student_disconnected', { attemptId: data.id, socketId: socket.id });
-                
-                // Update all live maps
-                for (const [, exam] of liveExams) {
-                    if (exam.students.has(data.id)) {
-                        const student = exam.students.get(data.id);
-                        if (student && !['SUBMITTED', 'FORCE_SUBMITTED', 'AUTO_SUBMITTED', 'ENDED_BY_ADMIN'].includes(student.status)) {
-                            student.status = 'DISCONNECTED';
-                            io.to(`monitor:${exam.examId}`).emit('student_update', { attemptId: data.id, status: 'DISCONNECTED' });
-                        }
+
+                const exam = liveExams.get(data.exam_id);
+                if (exam && exam.students.has(data.id)) {
+                    const student = exam.students.get(data.id);
+                    if (student && !TERMINAL_ATTEMPT_STATUSES.has(student.status)) {
+                        student.status = 'DISCONNECTED';
+                        io.to(`monitor:${exam.examId}`).emit('student_update', { attemptId: data.id, status: 'DISCONNECTED' });
                     }
                 }
             }

@@ -1,15 +1,19 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { io, Socket } from 'socket.io-client';
-import { saveAnswerLocal, markAnswersSynced, getAllAnswersForAttempt } from '../lib/db';
+import { saveAnswerLocal, markAnswersSynced, getAllAnswersForAttempt, getPendingAnswers } from '../lib/db';
 import {
     Clock, CheckCircle2, Wifi, WifiOff, RefreshCcw,
     Bookmark, ChevronLeft, ChevronRight, AlertTriangle,
     Flag, Circle, CheckCircle, Info, X, CloudCog, Lock
 } from 'lucide-react';
 
-const SOCKET_URL = (import.meta as any).env?.VITE_SOCKET_URL || 'https://ew-exam-portal-backend.onrender.com';
-const API_URL = (import.meta as any).env?.VITE_API_URL || 'https://ew-exam-portal-backend.onrender.com';
+const SOCKET_URL = ((import.meta as any).env?.VITE_SOCKET_URL || (import.meta as any).env?.VITE_API_URL || 'https://ew-exam-portal-backend.onrender.com')
+    .replace(/\/+$/, '')
+    .replace(/\/api$/, '');
+const API_URL = ((import.meta as any).env?.VITE_API_URL || 'https://ew-exam-portal-backend.onrender.com')
+    .replace(/\/+$/, '')
+    .replace(/\/api$/, '');
 
 interface Option {
     id: string;
@@ -71,13 +75,22 @@ export default function ExamInterface() {
     const [violations, setViolations] = useState<string[]>([]);
     const [showViolationBanner, setShowViolationBanner] = useState(false);
     const [syncQueueSize, setSyncQueueSize] = useState(0);
+    const [syncErrorBanner, setSyncErrorBanner] = useState<string | null>(null);
     const [isSubmitting, setIsSubmitting] = useState(false);
     const [online, setOnline] = useState(navigator.onLine);
     const [isOfflineGracePeriod, setIsOfflineGracePeriod] = useState(false);
     const [offlineCountdown, setOfflineCountdown] = useState(120); // 2-minute cooldown
     const autosaveRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const isDirtyRef = useRef(false);
+    const pendingQuestionIdsRef = useRef<Set<string>>(new Set());
+    const syncInFlightRef = useRef<Promise<boolean> | null>(null);
+    const consecutiveSyncFailuresRef = useRef(0);
+    const submittingRef = useRef(false);
+    const submittedRef = useRef(false);
     const isElectron = typeof window !== 'undefined' && !!(window as any).electronAPI;
+
+    useEffect(() => { answersRef.current = answers; }, [answers]);
+    useEffect(() => { submittedRef.current = submitted; }, [submitted]);
 
     useEffect(() => {
         if (!session) { navigate('/'); }
@@ -94,13 +107,24 @@ export default function ExamInterface() {
     useEffect(() => {
         if (!session) return;
         const remoteAnswers = session.existingAnswers || {};
-        getAllAnswersForAttempt(session.attemptId).then(async (loaded) => {
+        Promise.all([
+            getAllAnswersForAttempt(session.attemptId),
+            getPendingAnswers(session.attemptId),
+        ]).then(async ([loaded, pendingRecords]) => {
             const merged = { ...remoteAnswers, ...loaded };
+            for (const p of pendingRecords) {
+                pendingQuestionIdsRef.current.add(p.questionId);
+            }
+            if (pendingQuestionIdsRef.current.size > 0) {
+                isDirtyRef.current = true;
+                setSyncQueueSize(pendingQuestionIdsRef.current.size);
+            }
             // Ensure remote answers are persisted to local IndexedDB for offline resilience
             for (const [qid, opt] of Object.entries(remoteAnswers)) {
                 if (loaded[qid] === undefined && opt) {
                     try {
                         await saveAnswerLocal(session.attemptId, qid, opt);
+                        await markAnswersSynced([`${session.attemptId}_${qid}`]);
                     } catch (e) {
                         console.warn('[Hydration] Failed to save answer locally:', e);
                     }
@@ -198,6 +222,7 @@ export default function ExamInterface() {
         const socket = io(SOCKET_URL, { transports: ['polling', 'websocket'] });
         socketRef.current = socket;
         socket.on('connect', () => {
+            setOnline(true);
             socket.emit('join_exam', {
                 examId: session.exam.id,
                 attemptId: session.attemptId,
@@ -206,8 +231,23 @@ export default function ExamInterface() {
                 appVersion: session.appVersion || '1.2',
             });
         });
+        socket.on('connect_error', async () => {
+            if (submittedRef.current) return;
+            try {
+                const res = await fetch(`${API_URL}/api/health`, { method: 'GET', signal: AbortSignal.timeout(2500), cache: 'no-store' });
+                if (!res.ok) throw new Error('unhealthy');
+            } catch {
+                if (!submittedRef.current) {
+                    setOnline(false);
+                    setIsOfflineGracePeriod(prev => {
+                        if (!prev) setOfflineCountdown(120);
+                        return true;
+                    });
+                }
+            }
+        });
         socket.on('version_error', (data: any) => {
-            alert(`Application Update Required: ${data?.message || 'Your application version is outdated.'}`);
+            alert(`Application Update Required: ${data?.details || data?.message || data?.error || 'Your application version is outdated.'}`);
             navigate('/');
         });
         socket.on('force_submit', () => handleSubmit(true));
@@ -228,77 +268,176 @@ export default function ExamInterface() {
 
     const saveAnswer = useCallback((questionId: string, option: string | null) => {
         if (!session) return;
-        saveAnswerLocal(session.attemptId, questionId, option);
+        pendingQuestionIdsRef.current.add(questionId);
+        isDirtyRef.current = true;
+        setSyncQueueSize(pendingQuestionIdsRef.current.size);
+        saveAnswerLocal(session.attemptId, questionId, option).catch(e => {
+            console.warn('[IndexedDB] Local answer persistence failed:', e);
+        });
     }, [session]);
+
+    const gatherPendingEntries = useCallback(async (): Promise<{ questionId: string; selectedOption: string | null }[]> => {
+        if (!session) return [];
+        const pendingRecords = await getPendingAnswers(session.attemptId).catch(() => []);
+        const combinedIds = new Set<string>(pendingQuestionIdsRef.current);
+        for (const r of pendingRecords) {
+            combinedIds.add(r.questionId);
+        }
+        return Array.from(combinedIds).map(questionId => ({
+            questionId,
+            selectedOption: answersRef.current[questionId] ?? null,
+        }));
+    }, [session]);
+
+    const syncPendingAnswers = useCallback(async (opts?: {
+        maxRetries?: number;
+        enterGraceOnFailure?: boolean;
+    }): Promise<boolean> => {
+        if (!session) return true;
+        if (syncInFlightRef.current) {
+            await syncInFlightRef.current;
+        }
+
+        const maxRetries = opts?.maxRetries ?? 1;
+        const enterGraceOnFailure = opts?.enterGraceOnFailure ?? true;
+
+        const runSync = async (): Promise<boolean> => {
+            let attempt = 0;
+            while (attempt < maxRetries) {
+                const snapshot = await gatherPendingEntries();
+                if (snapshot.length === 0) {
+                    isDirtyRef.current = false;
+                    setSyncQueueSize(0);
+                    return true;
+                }
+
+                try {
+                    setSyncQueueSize(snapshot.length);
+                    const res = await fetch(`${API_URL}/api/attempts/${session.attemptId}/answers`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ answers: snapshot }),
+                        signal: AbortSignal.timeout(9000),
+                    });
+
+                    if (res.ok) {
+                        consecutiveSyncFailuresRef.current = 0;
+                        setSyncErrorBanner(null);
+                        setOnline(true);
+                        if (isOfflineGracePeriod) {
+                            setIsOfflineGracePeriod(false);
+                            setOfflineCountdown(120);
+                        }
+
+                        // Only mark items SYNCED if student didn't change them again while POST was in-flight
+                        const syncedDbIds: string[] = [];
+                        for (const item of snapshot) {
+                            const currentVal = answersRef.current[item.questionId] ?? null;
+                            if (currentVal === (item.selectedOption ?? null)) {
+                                pendingQuestionIdsRef.current.delete(item.questionId);
+                                syncedDbIds.push(`${session.attemptId}_${item.questionId}`);
+                            }
+                        }
+                        if (syncedDbIds.length > 0) {
+                            await markAnswersSynced(syncedDbIds).catch(() => {});
+                        }
+
+                        const remaining = pendingQuestionIdsRef.current.size;
+                        isDirtyRef.current = remaining > 0;
+                        setSyncQueueSize(remaining);
+
+                        // Monitoring-only notification (non-blocking)
+                        const socket = socketRef.current;
+                        if (socket?.connected && session.exam.id) {
+                            const allAnsweredSnapshot = Object.entries(answersRef.current)
+                                .map(([questionId, selectedOption]) => ({ questionId, selectedOption: selectedOption ?? null }));
+                            socket.emit('sync_batch', {
+                                attemptId: session.attemptId,
+                                examId: session.exam.id,
+                                answers: allAnsweredSnapshot,
+                            }, () => {});
+                        }
+
+                        // If student edited another answer mid-request, loop will send delta cleanly if retries allow
+                        if (remaining === 0) return true;
+                    } else if (res.status === 403) {
+                        const errData = await res.json().catch(() => ({}));
+                        if (errData?.terminal) {
+                            // Attempt is already finalized on server; prevent endless retry storms
+                            pendingQuestionIdsRef.current.clear();
+                            isDirtyRef.current = false;
+                            setSyncQueueSize(0);
+                            return true;
+                        }
+                        throw new Error(errData?.error || `HTTP ${res.status}`);
+                    } else {
+                        throw new Error(`HTTP ${res.status}`);
+                    }
+                } catch (err) {
+                    attempt++;
+                    console.warn(`[SyncWorker] Answer sync attempt ${attempt}/${maxRetries} failed:`, err);
+                    consecutiveSyncFailuresRef.current += 1;
+                    if (enterGraceOnFailure && consecutiveSyncFailuresRef.current >= 2 && !submittedRef.current) {
+                        setOnline(false);
+                        setIsOfflineGracePeriod(prev => {
+                            if (!prev) setOfflineCountdown(120);
+                            return true;
+                        });
+                    }
+                    if (attempt < maxRetries) {
+                        const backoff = Math.min(1000 * Math.pow(2, attempt - 1), 8000);
+                        await new Promise(r => setTimeout(r, backoff));
+                    }
+                }
+            }
+            return false;
+        };
+
+        const p = runSync().finally(() => {
+            if (syncInFlightRef.current === p) {
+                syncInFlightRef.current = null;
+            }
+        });
+        syncInFlightRef.current = p;
+        return p;
+    }, [session, gatherPendingEntries, isOfflineGracePeriod]);
 
     useEffect(() => {
         if (submitted || !session) return;
         let isCancelled = false;
 
-        const syncAnswers = async () => {
-            if (isCancelled || submitted) return;
-            // Only sync over network if student answered/changed an option
-            if (isDirtyRef.current) {
-                try {
-                    const allAnswers = Object.entries(answersRef.current)
-                        .map(([questionId, selectedOption]) => ({ questionId, selectedOption: selectedOption ?? null }));
-                    if (allAnswers.length > 0) {
-                        setSyncQueueSize(allAnswers.length);
-                        const res = await fetch(`${API_URL}/api/attempts/${session.attemptId}/answers`, {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ answers: allAnswers }),
-                            signal: AbortSignal.timeout(8000),
-                        });
-                        if (res.ok) {
-                            isDirtyRef.current = false;
-                            setSyncQueueSize(0);
-                            const socket = socketRef.current;
-                            if (socket?.connected && session.exam.id) {
-                                socket.emit('sync_batch', {
-                                    attemptId: session.attemptId,
-                                    examId: session.exam.id,
-                                    answers: allAnswers,
-                                }, () => {}); 
-                            }
-                        }
-                    }
-                } catch (e) {
-                    console.warn('[SyncWorker] HTTP sync failed, will retry:', e);
-                }
+        const scheduleLoop = async () => {
+            if (isCancelled || submittedRef.current) return;
+            if (isDirtyRef.current || pendingQuestionIdsRef.current.size > 0) {
+                await syncPendingAnswers({ maxRetries: 1, enterGraceOnFailure: true });
             }
-            // Add 5-8s jitter to distribute student requests and avoid burst concurrency
-            if (!isCancelled && !submitted) {
+            if (!isCancelled && !submittedRef.current) {
                 const jitter = Math.floor(Math.random() * 3000);
-                autosaveRef.current = setTimeout(syncAnswers, 5000 + jitter) as any;
+                autosaveRef.current = setTimeout(scheduleLoop, 5000 + jitter) as any;
             }
         };
 
         const initialJitter = Math.floor(Math.random() * 2000);
-        autosaveRef.current = setTimeout(syncAnswers, 4000 + initialJitter) as any;
+        autosaveRef.current = setTimeout(scheduleLoop, 4000 + initialJitter) as any;
 
         return () => {
             isCancelled = true;
             if (autosaveRef.current) clearTimeout(autosaveRef.current as any);
         };
-    }, [submitted, session]);
+    }, [submitted, session, syncPendingAnswers]);
 
     const handleSelectOption = (questionId: string, optId: string) => {
-        isDirtyRef.current = true;
-        setAnswers(prev => {
-            const next = { ...prev, [questionId]: optId };
-            saveAnswer(questionId, optId);
-            return next;
-        });
+        const next = { ...answersRef.current, [questionId]: optId };
+        answersRef.current = next;
+        setAnswers(next);
+        saveAnswer(questionId, optId);
     };
 
     const handleClearAnswer = (questionId: string) => {
-        isDirtyRef.current = true;
-        setAnswers(prev => {
-            const next = { ...prev, [questionId]: null };
-            saveAnswer(questionId, null);
-            return next;
-        });
+        const next = { ...answersRef.current, [questionId]: null };
+        answersRef.current = next;
+        setAnswers(next);
+        saveAnswer(questionId, null);
     };
 
     const toggleMarkForReview = (questionId: string) => {
@@ -311,129 +450,144 @@ export default function ExamInterface() {
     };
 
     const handleSubmit = async (auto = false, reason = 'normal') => {
-        if (submitted) return;
+        if (submittedRef.current || submittingRef.current) return;
+        submittingRef.current = true;
         setIsSubmitting(true);
         setShowSubmitConfirm(false);
+        setSyncErrorBanner(null);
         if (autosaveRef.current) clearTimeout(autosaveRef.current as any);
 
-        const allAnswers = Object.entries(answersRef.current)
-            .map(([questionId, selectedOption]) => ({ questionId, selectedOption: selectedOption ?? null }));
-
-        if (allAnswers.length > 0) {
-            let saved = false;
-            let retries = 0;
-            const maxRetries = 5;
-            while (!saved && retries < maxRetries) {
-                try {
-                    const res = await fetch(`${API_URL}/api/attempts/${session!.attemptId}/answers`, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ answers: allAnswers }),
-                        signal: AbortSignal.timeout(10000),
-                    });
-                    if (res.ok) saved = true;
-                    else throw new Error(`HTTP ${res.status}`);
-                } catch (e) {
-                    retries++;
-                    if (retries < maxRetries) {
-                        const backoff = Math.min(1000 * Math.pow(2, retries - 1), 8000);
-                        await new Promise(r => setTimeout(r, backoff));
-                    }
-                }
-            }
-        }
-
-        let confirmed = false;
-        const socket = socketRef.current;
-        if (socket && socket.connected && session) {
-            const socketResult = await new Promise<{ success: boolean; result?: any }>((resolve) => {
-                const timer = setTimeout(() => {
-                    socket.off('exam_submitted', handler);
-                    resolve({ success: false });
-                }, 3000);
-
-                const handler = (data: any) => {
-                    clearTimeout(timer);
-                    resolve({ success: true, result: data?.result });
-                };
-
-                socket.once('exam_submitted', handler);
-                socket.emit('submit_exam', {
-                    attemptId: session.attemptId,
-                    examId: session.exam.id,
-                    reason,
-                });
+        try {
+            // Step 1: Synchronize all pending answers with retries BEFORE submitting
+            const allPendingSynced = await syncPendingAnswers({
+                maxRetries: 5,
+                enterGraceOnFailure: false,
             });
 
-            if (socketResult.success) {
-                confirmed = true;
-                if (socketResult.result && session.exam.show_results_to_students) {
-                    setResult(socketResult.result);
-                }
-            }
-        }
+            const unsyncedAfterRetries = allPendingSynced ? [] : await gatherPendingEntries();
 
-        // HTTP Fallback if socket is disconnected or failed to acknowledge within 3s
-        if (!confirmed && session) {
-            console.warn('[SUBMIT] Socket submission unconfirmed, initiating HTTP fallback to /api/attempts/:attemptId/submit');
-            let httpRetries = 0;
-            const maxHttpRetries = 3;
-            while (!confirmed && httpRetries < maxHttpRetries) {
-                try {
-                    const res = await fetch(`${API_URL}/api/attempts/${session.attemptId}/submit`, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ reason }),
-                        signal: AbortSignal.timeout(8000),
+            // Manual submit must NEVER silently submit incomplete/outdated answers
+            if (unsyncedAfterRetries.length > 0 && !auto) {
+                const msg = `${unsyncedAfterRetries.length} answer(s) could not be synchronized to the server due to network issues. Your responses remain safely saved on this device. Please verify your connection and click Submit Examination again.`;
+                setSyncErrorBanner(msg);
+                alert(msg);
+                return;
+            }
+
+            let confirmed = false;
+            let submissionErrorMsg = '';
+            const socket = socketRef.current;
+
+            // Step 2: Use Socket submit ONLY when all pending answers are already persisted
+            if (unsyncedAfterRetries.length === 0 && socket && socket.connected && session) {
+                const socketResult = await new Promise<{ success: boolean; rejected?: boolean; error?: string; result?: any }>((resolve) => {
+                    const cleanup = () => {
+                        clearTimeout(timer);
+                        socket.off('exam_submitted', onSubmitted);
+                        socket.off('exam_submission_failed', onFailed);
+                    };
+
+                    const timer = setTimeout(() => {
+                        cleanup();
+                        resolve({ success: false });
+                    }, 3000);
+
+                    const onSubmitted = (data: any) => {
+                        cleanup();
+                        resolve({ success: true, result: data?.result });
+                    };
+
+                    const onFailed = (data: any) => {
+                        cleanup();
+                        resolve({ success: false, rejected: true, error: data?.error });
+                    };
+
+                    socket.once('exam_submitted', onSubmitted);
+                    socket.once('exam_submission_failed', onFailed);
+                    socket.emit('submit_exam', {
+                        attemptId: session.attemptId,
+                        examId: session.exam.id,
+                        reason,
                     });
-                    if (res.ok) {
-                        const data = await res.json().catch(() => ({}));
-                        confirmed = true;
-                        if (data.result && session.exam.show_results_to_students) {
-                            setResult(data.result);
-                        }
-                    } else {
-                        throw new Error(`HTTP ${res.status}`);
+                });
+
+                if (socketResult.success) {
+                    confirmed = true;
+                    if (socketResult.result && session.exam.show_results_to_students) {
+                        setResult(socketResult.result);
                     }
-                } catch (err) {
-                    httpRetries++;
-                    if (httpRetries < maxHttpRetries) {
-                        await new Promise(r => setTimeout(r, 1000 * httpRetries));
+                } else if (socketResult.rejected && !auto && socketResult.error) {
+                    submissionErrorMsg = socketResult.error;
+                }
+            }
+
+            // Step 3: HTTP Fallback (bundles any unsaved pending answers cleanly for atomic auto-submit recovery)
+            if (!confirmed && !submissionErrorMsg && session) {
+                console.warn('[SUBMIT] Initiating HTTP submit fallback to /api/attempts/:attemptId/submit');
+                let httpRetries = 0;
+                const maxHttpRetries = 3;
+                while (!confirmed && httpRetries < maxHttpRetries) {
+                    try {
+                        const res = await fetch(`${API_URL}/api/attempts/${session.attemptId}/submit`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                                reason,
+                                ...(unsyncedAfterRetries.length > 0 ? { answers: unsyncedAfterRetries } : {}),
+                            }),
+                            signal: AbortSignal.timeout(9000),
+                        });
+                        const data = await res.json().catch(() => ({}));
+                        if (res.ok) {
+                            confirmed = true;
+                            if (unsyncedAfterRetries.length > 0) {
+                                const syncedIds = unsyncedAfterRetries
+                                    .filter(a => (answersRef.current[a.questionId] ?? null) === (a.selectedOption ?? null))
+                                    .map(a => {
+                                        pendingQuestionIdsRef.current.delete(a.questionId);
+                                        return `${session.attemptId}_${a.questionId}`;
+                                    });
+                                if (syncedIds.length > 0) {
+                                    await markAnswersSynced(syncedIds).catch(() => {});
+                                }
+                            }
+                            if (data.result && session.exam.show_results_to_students) {
+                                setResult(data.result);
+                            }
+                        } else if (res.status >= 400 && res.status < 500 && !auto) {
+                            submissionErrorMsg = data?.error || `Submission rejected (${res.status})`;
+                            break;
+                        } else {
+                            throw new Error(data?.error || `HTTP ${res.status}`);
+                        }
+                    } catch (err) {
+                        httpRetries++;
+                        if (httpRetries < maxHttpRetries) {
+                            await new Promise(r => setTimeout(r, 1000 * httpRetries));
+                        }
                     }
                 }
             }
-        }
 
-        if (confirmed) {
-            setSubmitted(true);
+            if (confirmed) {
+                submittedRef.current = true;
+                setSubmitted(true);
+                sessionStorage.removeItem('examSession');
+            } else {
+                const failureText = submissionErrorMsg ||
+                    'Submission could not be confirmed by the server due to network issues. Your answers are saved safely on this machine. Please check your connection and click Submit Examination again.';
+                setSyncErrorBanner(failureText);
+                alert(failureText);
+            }
+        } finally {
             setIsSubmitting(false);
-            sessionStorage.removeItem('examSession');
-        } else {
-            setIsSubmitting(false);
-            alert('Submission could not be confirmed by the server due to network issues. Your answers are saved locally on this machine. Please check your network connection and click Submit Exam again.');
+            submittingRef.current = false;
         }
     };
 
     const pushAllAnswersNow = useCallback(async () => {
-        if (!session) return;
-        try {
-            const allAnswers = Object.entries(answersRef.current)
-                .map(([questionId, selectedOption]) => ({ questionId, selectedOption: selectedOption ?? null }));
-            if (allAnswers.length === 0) return;
-            const res = await fetch(`${API_URL}/api/attempts/${session.attemptId}/answers`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ answers: allAnswers }),
-                signal: AbortSignal.timeout(6000),
-            });
-            if (res.ok) {
-                isDirtyRef.current = false;
-                setSyncQueueSize(0);
-            }
-        } catch (e) {
-            console.warn('[ReconnectSync] Push answers failed:', e);
-        }
-    }, [session]);
+        await syncPendingAnswers({ maxRetries: 2, enterGraceOnFailure: false });
+    }, [syncPendingAnswers]);
 
     // Handle offline event & 2-minute cooldown window
     useEffect(() => {
@@ -512,7 +666,13 @@ export default function ExamInterface() {
         if (!isElectron || submitted || !session) return;
         const api = (window as any).electronAPI;
         if (api?.onBeforeQuit) {
-            api.onBeforeQuit(() => handleSubmit(true, 'app_closed'));
+            api.onBeforeQuit(async () => {
+                try {
+                    await handleSubmit(true, 'app_closed');
+                } finally {
+                    api?.notifyBeforeQuitDone?.();
+                }
+            });
         }
         return () => api?.removeBeforeQuitListener?.();
     }, [isElectron, submitted, session]);
@@ -557,8 +717,6 @@ export default function ExamInterface() {
     const currentQ = questions[Math.min(currentIdx, questions.length - 1)];
     const isNavLocked = Boolean(session.exam?.lock_question_navigation);
     const isCurrentAnswered = Boolean(currentQ && answers[currentQ.id] !== null && answers[currentQ.id] !== undefined && answers[currentQ.id] !== '');
-
-    useEffect(() => { answersRef.current = answers; }, [answers]);
 
     const answeredCount = Object.values(answers).filter(v => v !== null && v !== undefined && v !== '').length;
 
@@ -714,6 +872,14 @@ export default function ExamInterface() {
                     <Info className="text-amber-600" size={18} />
                     <p className="text-amber-900 text-sm font-medium">{announcement}</p>
                     <button onClick={() => setAnnouncement(null)} className="ml-auto text-amber-500 hover:text-amber-700"><X size={16}/></button>
+                </div>
+            )}
+
+            {syncErrorBanner && (
+                <div className="bg-red-50 border-b border-red-200 px-6 py-3 flex items-center gap-3 shrink-0">
+                    <AlertTriangle className="text-red-600 shrink-0" size={18} />
+                    <p className="text-red-900 text-sm font-medium">{syncErrorBanner}</p>
+                    <button onClick={() => setSyncErrorBanner(null)} className="ml-auto text-red-500 hover:text-red-700"><X size={16}/></button>
                 </div>
             )}
 
@@ -888,10 +1054,8 @@ export default function ExamInterface() {
                                     ) : (
                                         <button
                                             onClick={() => {
-                                                if (isNavLocked) {
-                                                    if (!isCurrentAnswered) return;
-                                                    saveAnswer(currentQ.id, answers[currentQ.id] ?? null);
-                                                    isDirtyRef.current = true;
+                                                if (isNavLocked && !isCurrentAnswered) {
+                                                    return;
                                                 }
                                                 setCurrentIdx(i => Math.min(questions.length - 1, i + 1));
                                             }}

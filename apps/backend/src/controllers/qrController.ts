@@ -345,6 +345,8 @@ export const resetStudentQrVerification = async (req: Request, res: Response) =>
             attemptId: attempt.id,
             verificationId,
             status: 'PENDING',
+            qrToken,
+            expiresAt,
         });
         emitQrStatusToMonitor(examId, {
             attemptId: attempt.id,

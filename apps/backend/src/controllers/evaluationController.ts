@@ -1,66 +1,105 @@
 import { Request, Response } from 'express';
 import { supabase } from '../config/supabase';
+import { flushAttemptToSupabase } from '../redisSyncWorker';
+import { emitAttemptSubmittedToAdmins } from '../socket';
+import { persistAnswersForAttempt, IncomingAnswerItem } from './studentController';
 
-// ─── Core evaluation logic ────────────────────────────────────────────────────
-export const evaluateExam = async (attemptId: string, reason: string = 'normal') => {
+export interface EvaluationOutcome {
+    success: boolean;
+    message?: string;
+    alreadyEvaluated?: boolean;
+    statusCode?: number;
+    error?: any;
+    examId?: string;
+    showResultsToStudents?: boolean;
+    score?: number;
+    correct?: number;
+    incorrect?: number;
+    skipped?: number;
+    totalMarks?: number;
+    percentage?: number;
+}
+
+// Per-attempt mutex within this server instance so concurrent Socket, HTTP fallback,
+// and exam:end handlers serialize cleanly instead of racing DB writes.
+const inFlightSubmissions = new Map<string, Promise<EvaluationOutcome>>();
+
+const formatExistingResult = (existingResult: any, examId: string, showResultsToStudents: boolean): EvaluationOutcome => ({
+    success: true,
+    message: 'Already evaluated',
+    alreadyEvaluated: true,
+    examId,
+    showResultsToStudents,
+    score: Number(existingResult.final_score ?? 0),
+    correct: Number(existingResult.correct_count ?? 0),
+    incorrect: Number(existingResult.wrong_count ?? 0),
+    skipped: Number(existingResult.skipped_count ?? 0),
+    totalMarks: Number(existingResult.total_marks ?? 0),
+    percentage: Number(existingResult.percentage ?? 0),
+});
+
+// ─── Core evaluation logic (idempotent + concurrent-safe) ─────────────────────
+export const evaluateExam = async (attemptId: string, reason: string = 'normal'): Promise<EvaluationOutcome> => {
     try {
-        console.log(`[EVALUATE] Starting evaluation for attempt: ${attemptId}, reason: ${reason}`);
+        console.log(`[EVALUATE] Evaluating attempt=${attemptId}, reason=${reason}`);
 
         const { data: attempt, error: attemptError } = await supabase
             .from('student_attempts')
-            .select('*')
+            .select('id, exam_id, status, assigned_question_ids, submit_reason, submission_time')
             .eq('id', attemptId)
-            .single();
+            .maybeSingle();
 
         if (attemptError || !attempt) {
             console.error(`[EVALUATE] Attempt not found: ${attemptId}`, attemptError);
-            throw new Error('Attempt not found');
+            return { success: false, statusCode: 404, error: 'Attempt not found' };
         }
 
-        console.log(`[EVALUATE] Attempt found. exam_id=${attempt.exam_id}, assigned=${attempt.assigned_question_ids?.length ?? 0}`);
+        if (attempt.status === 'ENDED_BY_ADMIN') {
+            return { success: false, statusCode: 403, error: 'Your exam was ended by the admin.' };
+        }
 
-        // Check if already evaluated — do NOT re-evaluate on normal path
+        const { data: examMeta } = await supabase
+            .from('exams')
+            .select('lock_question_navigation, show_results_to_students')
+            .eq('id', attempt.exam_id)
+            .maybeSingle();
+        const showResults = Boolean(examMeta?.show_results_to_students);
+
+        // Check if already evaluated — return existing score idempotently without duplicate insert
         const { data: existingResult } = await supabase
             .from('results')
             .select('*')
             .eq('attempt_id', attemptId)
-            .single();
+            .maybeSingle();
 
         if (existingResult) {
-            console.log(`[EVALUATE] Already evaluated (result id=${existingResult.id}), skipping.`);
-            // Ensure student_attempts status is SUBMITTED even if already evaluated
+            // Ensure student_attempts status is SUBMITTED if still non-terminal
             await supabase.from('student_attempts')
-                .update({ status: 'SUBMITTED', submission_time: new Date().toISOString() })
-                .eq('id', attemptId);
+                .update({
+                    status: 'SUBMITTED',
+                    submission_time: attempt.submission_time || new Date().toISOString(),
+                    submit_reason: attempt.submit_reason || reason || 'normal',
+                })
+                .eq('id', attemptId)
+                .in('status', ['WAITING', 'IN_PROGRESS', 'DISCONNECTED']);
 
-            return {
-                success: true,
-                message: 'Already evaluated',
-                score: existingResult.final_score,
-                correct: existingResult.correct_count,
-                incorrect: existingResult.wrong_count,
-                skipped: existingResult.skipped_count,
-                totalMarks: existingResult.total_marks
-            };
+            return formatExistingResult(existingResult, attempt.exam_id, showResults);
         }
 
-        // Fetch student's saved answers
-        const { data: answers, error: answerError } = await supabase
-            .from('student_answers')
-            .select('question_id, selected_option')
-            .eq('attempt_id', attemptId);
+        // Fetch student's saved answers & exam questions in parallel
+        const [{ data: answers, error: answerError }, { data: questions, error: qError }] = await Promise.all([
+            supabase
+                .from('student_answers')
+                .select('question_id, selected_option')
+                .eq('attempt_id', attemptId),
+            supabase
+                .from('questions')
+                .select('id, correct_option, marks, negative_marks')
+                .eq('exam_id', attempt.exam_id),
+        ]);
 
         if (answerError) throw answerError;
-        console.log(`[EVALUATE] student_answers rows: ${answers?.length ?? 0}`);
-
-        // Fetch all questions for the exam
-        const { data: questions, error: qError } = await supabase
-            .from('questions')
-            .select('id, correct_option, marks, negative_marks')
-            .eq('exam_id', attempt.exam_id);
-
         if (qError) throw qError;
-        console.log(`[EVALUATE] Questions in exam: ${questions?.length ?? 0}`);
 
         const questionMap = new Map((questions || []).map(q => [q.id, q]));
         const answerMap = new Map((answers || []).map(a => [a.question_id, a.selected_option]));
@@ -81,14 +120,13 @@ export const evaluateExam = async (attemptId: string, reason: string = 'normal')
         let totalMarks = 0;
         let negativeMarksTotal = 0;
 
-        const allAssignedIds: string[] = attempt.assigned_question_ids || [];
+        const allAssignedIds: string[] = Array.isArray(attempt.assigned_question_ids)
+            ? attempt.assigned_question_ids
+            : [];
 
         for (const qId of allAssignedIds) {
             const q = questionMap.get(qId);
-            if (!q) {
-                console.warn(`[EVALUATE] Question ${qId} not in questionMap — deleted after assignment?`);
-                continue;
-            }
+            if (!q) continue;
 
             const selectedOption = answerMap.get(qId);
 
@@ -97,32 +135,21 @@ export const evaluateExam = async (attemptId: string, reason: string = 'normal')
             } else if (normalizeCanonicalOptions(selectedOption) === normalizeCanonicalOptions(q.correct_option)) {
                 correctCount++;
                 totalMarks += Number(q.marks);
-                console.log(`[EVALUATE] Q=${qId} CORRECT (${selectedOption}===${q.correct_option}) +${q.marks}`);
             } else {
                 wrongCount++;
                 totalMarks -= Number(q.negative_marks);
                 negativeMarksTotal += Number(q.negative_marks);
-                console.log(`[EVALUATE] Q=${qId} WRONG (${selectedOption}!==${q.correct_option}) -${q.negative_marks}`);
             }
         }
 
-        console.log(`[EVALUATE] RESULT: correct=${correctCount} wrong=${wrongCount} skipped=${skippedCount} score=${totalMarks}`);
-
         // If Question Navigation is locked and submission is normal (not auto-timeout/force), all questions must be answered
-        if (reason === 'normal' && skippedCount > 0) {
-            const { data: examData } = await supabase
-                .from('exams')
-                .select('lock_question_navigation')
-                .eq('id', attempt.exam_id)
-                .single();
-
-            if (examData?.lock_question_navigation) {
-                console.warn(`[EVALUATE] Rejected normal submit for attempt ${attemptId}: navigation is locked and ${skippedCount} questions were skipped.`);
-                return {
-                    success: false,
-                    error: 'All questions must be answered sequentially before submitting.'
-                };
-            }
+        if (reason === 'normal' && skippedCount > 0 && examMeta?.lock_question_navigation) {
+            console.warn(`[EVALUATE] Rejected normal submit for attempt ${attemptId}: navigation locked and ${skippedCount} skipped.`);
+            return {
+                success: false,
+                statusCode: 400,
+                error: 'All questions must be answered sequentially before submitting.',
+            };
         }
 
         const maxPossibleMarks = allAssignedIds.reduce((sum, qId) => {
@@ -130,7 +157,8 @@ export const evaluateExam = async (attemptId: string, reason: string = 'normal')
             return sum + (q ? Number(q.marks) : 0);
         }, 0);
 
-        const percentage = maxPossibleMarks > 0 ? (totalMarks / maxPossibleMarks) * 100 : 0;
+        const rawPct = maxPossibleMarks > 0 ? (totalMarks / maxPossibleMarks) * 100 : 0;
+        const roundedPct = Number(rawPct.toFixed(2));
 
         const { error: resultError } = await supabase
             .from('results')
@@ -143,46 +171,159 @@ export const evaluateExam = async (attemptId: string, reason: string = 'normal')
                 total_marks: maxPossibleMarks,
                 negative_marks: negativeMarksTotal,
                 final_score: totalMarks,
-                percentage: Number(percentage.toFixed(2))
+                percentage: roundedPct,
             }]);
 
         if (resultError) {
-            console.error(`[EVALUATE] Failed to save result:`, resultError);
+            // Concurrent submission won the unique constraint (attempt_id) — handle idempotently!
+            if (resultError.code === '23505') {
+                const { data: winnerResult } = await supabase
+                    .from('results')
+                    .select('*')
+                    .eq('attempt_id', attemptId)
+                    .maybeSingle();
+
+                if (winnerResult) {
+                    await supabase.from('student_attempts')
+                        .update({
+                            status: 'SUBMITTED',
+                            submission_time: attempt.submission_time || new Date().toISOString(),
+                            submit_reason: attempt.submit_reason || reason || 'normal',
+                        })
+                        .eq('id', attemptId)
+                        .in('status', ['WAITING', 'IN_PROGRESS', 'DISCONNECTED']);
+
+                    return formatExistingResult(winnerResult, attempt.exam_id, showResults);
+                }
+            }
+            console.error('[EVALUATE] Failed to save result:', resultError);
             throw resultError;
         }
 
-        console.log(`[EVALUATE] Saved result OK. final_score=${totalMarks}`);
-
+        const nowISO = new Date().toISOString();
         await supabase.from('student_attempts')
-            .update({ status: 'SUBMITTED', submission_time: new Date().toISOString() })
-            .eq('id', attemptId);
+            .update({
+                status: 'SUBMITTED',
+                submission_time: nowISO,
+                submit_reason: reason || 'normal',
+            })
+            .eq('id', attemptId)
+            .in('status', ['WAITING', 'IN_PROGRESS', 'DISCONNECTED']);
+
+        console.log(`[EVALUATE] Saved result OK attempt=${attemptId} score=${totalMarks}/${maxPossibleMarks} (${correctCount}/${wrongCount}/${skippedCount})`);
 
         return {
             success: true,
+            alreadyEvaluated: false,
+            examId: attempt.exam_id,
+            showResultsToStudents: showResults,
             score: totalMarks,
             correct: correctCount,
             incorrect: wrongCount,
             skipped: skippedCount,
-            totalMarks: maxPossibleMarks
+            totalMarks: maxPossibleMarks,
+            percentage: roundedPct,
         };
-
     } catch (err) {
         console.error('[EVALUATE] Fatal error:', err);
-        return { success: false, error: err };
+        return { success: false, statusCode: 500, error: 'Evaluation failed' };
     }
+};
+
+/**
+ * Shared authoritative finalization pipeline used by Socket.IO submit_exam,
+ * HTTP POST /api/attempts/:attemptId/submit fallback, force_submit, and exam:end.
+ */
+export const finalizeAndSubmitAttempt = async (params: {
+    attemptId: string;
+    examId?: string;
+    reason?: string;
+    pendingAnswers?: IncomingAnswerItem[];
+}): Promise<EvaluationOutcome> => {
+    const attemptId = String(params.attemptId || '').trim();
+    const reason = (params.reason || 'normal').trim() || 'normal';
+    if (!attemptId) {
+        return { success: false, statusCode: 400, error: 'Missing attemptId' };
+    }
+
+    const existingPromise = inFlightSubmissions.get(attemptId);
+    if (existingPromise) {
+        return existingPromise;
+    }
+
+    const run = (async (): Promise<EvaluationOutcome> => {
+        try {
+            // Persist any pending answers bundled with fallback submit BEFORE evaluation
+            if (Array.isArray(params.pendingAnswers) && params.pendingAnswers.length > 0) {
+                const saveRes = await persistAnswersForAttempt(attemptId, params.pendingAnswers);
+                if (!saveRes.ok && !saveRes.terminal) {
+                    return {
+                        success: false,
+                        statusCode: saveRes.status,
+                        error: saveRes.error,
+                    };
+                }
+            }
+
+            await flushAttemptToSupabase(attemptId);
+            const outcome = await evaluateExam(attemptId, reason);
+
+            if (outcome.success && !outcome.alreadyEvaluated && outcome.examId) {
+                emitAttemptSubmittedToAdmins({
+                    attemptId,
+                    examId: params.examId || outcome.examId,
+                    reason,
+                });
+            }
+
+            return outcome;
+        } finally {
+            inFlightSubmissions.delete(attemptId);
+        }
+    })();
+
+    inFlightSubmissions.set(attemptId, run);
+    return run;
 };
 
 // ─── HTTP: POST /api/attempts/:attemptId/submit ───────────────────────────────
 export const submitExam = async (req: Request, res: Response) => {
-    const { attemptId } = req.params;
-    const { reason } = req.body || {};
+    const attemptId = String(req.params.attemptId || '').trim();
+    const { reason, answers } = (req.body || {}) as {
+        reason?: string;
+        answers?: IncomingAnswerItem[];
+    };
     if (!attemptId) return res.status(400).json({ error: 'Missing attemptId' });
-    const result = await evaluateExam(attemptId as string, reason || 'normal');
-    if (result.success) {
-        res.status(200).json({ message: 'Exam submitted and evaluated successfully' });
-    } else {
-        res.status(400).json({ error: result.error || 'Evaluation failed' });
+
+    const outcome = await finalizeAndSubmitAttempt({
+        attemptId,
+        reason: reason || 'normal',
+        pendingAnswers: Array.isArray(answers) ? answers : undefined,
+    });
+
+    if (!outcome.success) {
+        return res.status(outcome.statusCode || 400).json({
+            error: typeof outcome.error === 'string' ? outcome.error : 'Evaluation failed',
+        });
     }
+
+    const clientResult = outcome.showResultsToStudents
+        ? {
+            score: outcome.score,
+            correct: outcome.correct,
+            incorrect: outcome.incorrect,
+            skipped: outcome.skipped,
+            totalMarks: outcome.totalMarks,
+            percentage: outcome.percentage,
+        }
+        : undefined;
+
+    return res.status(200).json({
+        success: true,
+        message: 'Exam submitted and evaluated successfully',
+        alreadySubmitted: Boolean(outcome.alreadyEvaluated),
+        ...(clientResult ? { result: clientResult } : {}),
+    });
 };
 
 // ─── HTTP: POST /api/attempts/:attemptId/re-evaluate ─────────────────────────

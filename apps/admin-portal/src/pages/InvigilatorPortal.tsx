@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import jsQR from 'jsqr';
+import { normalizeApiBase } from '../lib/api';
 import {
     Camera,
     CheckCircle2,
@@ -16,7 +17,7 @@ import {
     Loader2,
 } from 'lucide-react';
 
-const API_BASE = import.meta.env.VITE_API_URL || 'https://ew-exam-portal-backend.onrender.com/api';
+const API_BASE = normalizeApiBase(import.meta.env.VITE_API_URL);
 
 type Step = 'invalid_link' | 'code' | 'scanner' | 'review';
 

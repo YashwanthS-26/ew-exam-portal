@@ -17,21 +17,23 @@ import { authMiddleware } from '../middleware/authMiddleware';
 
 const router = Router();
 
-// ─── PUBLIC ───────────────────────────────────────────────────────────────────
+// ─── PUBLIC (Student Client / Pre-join) ─────────────────────────────────────
 router.get('/app-version', getAppVersionConfig); // Authoritative application version
-router.get('/stats', getStats);
-router.get('/results', getAllResults);
 router.post('/join', joinExam);              // Student joins exam
 router.post('/qr-request', requestQrVerification); // Student QR verification init/recovery
 router.get('/qr-status/:attemptId', getQrStatusFallback); // Low-frequency fallback only when socket disconnected
 router.get('/validate/:examCode', validateExam);  // Validate exam code (step 1)
-router.get('/', getExams);
+
+// ─── PROTECTED ADMIN ROUTES ──────────────────────────────────────────────────
+router.get('/stats', authMiddleware, getStats);
+router.get('/results', authMiddleware, getAllResults);
+router.get('/', authMiddleware, getExams);
 
 // Protected - create
 router.post('/', authMiddleware, createExam);
 
 // Single exam (order matters: specific paths before :id params)
-router.get('/:id', getExam);
+router.get('/:id', authMiddleware, getExam);
 router.patch('/:id', authMiddleware, updateExam);
 router.delete('/:id', authMiddleware, deleteExam);
 router.post('/:id/publish', authMiddleware, publishExam);

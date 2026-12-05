@@ -3,10 +3,15 @@ import http from 'http';
 import { Server } from 'socket.io';
 import cors from 'cors';
 import dotenv from 'dotenv';
-import { createClient } from '@supabase/supabase-js';
 import compression from 'compression';
 
 dotenv.config();
+
+import { validateRequiredSecrets } from './config/secrets';
+validateRequiredSecrets();
+
+import { supabase } from './config/supabase';
+export { supabase };
 
 const app = express();
 const server = http.createServer(app);
@@ -25,11 +30,6 @@ const io = new Server(server, {
     methods: ['GET', 'POST']
   }
 });
-
-// Setup Supabase Client
-const supabaseUrl = process.env.SUPABASE_URL || 'https://xveakbhekknxpuxzafju.supabase.co';
-const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || 'your_service_role_key_here';
-export const supabase = createClient(supabaseUrl, supabaseKey);
 
 import { setupSocketHandlers } from './socket';
 
@@ -83,26 +83,32 @@ server.listen(PORT, () => {
 });
 
 // Graceful shutdown
-const shutdown = () => {
-  console.log('SIGTERM/SIGINT received. Shutting down gracefully...');
+let isShuttingDown = false;
+const shutdown = (exitCode = 0) => {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  console.log(`Shutdown initiated (exitCode=${exitCode})...`);
+  const forceExitTimer = setTimeout(() => {
+    console.error('Forced exit after shutdown timeout.');
+    process.exit(exitCode || 1);
+  }, 5000);
+  forceExitTimer.unref();
+
   server.close(() => {
     console.log('HTTP server closed.');
     io.close(() => {
       console.log('Socket.IO closed.');
-      process.exit(0);
+      process.exit(exitCode);
     });
   });
 };
 
-process.on('SIGTERM', shutdown);
-process.on('SIGINT', shutdown);
+process.on('SIGTERM', () => shutdown(0));
+process.on('SIGINT', () => shutdown(0));
 process.on('unhandledRejection', (reason) => {
   console.error('[UNHANDLED REJECTION]', reason);
 });
 process.on('uncaughtException', (err) => {
-  console.error('[UNCAUGHT EXCEPTION]', err);
+  console.error('[UNCAUGHT EXCEPTION] Fatal error; triggering controlled restart:', err);
+  shutdown(1);
 });
-
-// Trigger nodemon restart
-
-// Trigger nodemon restart 2

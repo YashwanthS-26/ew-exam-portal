@@ -1,8 +1,15 @@
 import axios from 'axios';
 
+export function normalizeApiBase(rawUrl: string | undefined | null): string {
+  const cleaned = String(rawUrl || 'https://ew-exam-portal-backend.onrender.com/api')
+    .trim()
+    .replace(/\/+$/, '');
+  return cleaned.endsWith('/api') ? cleaned : `${cleaned}/api`;
+}
+
 // Configure the base URL for the backend API
 const api = axios.create({
-  baseURL: import.meta.env.VITE_API_URL || 'https://ew-exam-portal-backend.onrender.com/api',
+  baseURL: normalizeApiBase(import.meta.env.VITE_API_URL),
   headers: {
     'Content-Type': 'application/json',
   },

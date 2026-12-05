@@ -1,6 +1,8 @@
 import { Request, Response } from 'express';
+import * as crypto from 'crypto';
 import { supabase } from '../config/supabase';
 import { liveExams } from '../socket';
+import { finalizeAndSubmitAttempt } from './evaluationController';
 import { REQUIRED_APP_VERSION, validateAppVersion } from '../config/version';
 import {
     assignQuestionsForAttempt,
@@ -8,6 +10,23 @@ import {
     reconcileAttemptOptionOrders,
     sortQuestionsDeterministically,
 } from '../utils/randomization';
+
+// Bounded per-exam cache of recent question sequence signatures (avoids O(N^2) DB reads on join)
+const examSequenceCache = new Map<string, string[][]>();
+
+const hashSequence = (ids: readonly string[]): string =>
+    crypto.createHash('sha256').update(ids.join(',')).digest('hex').slice(0, 16);
+
+const recordExamSequence = (examId: string, assignedQuestionIds: string[]) => {
+    if (!assignedQuestionIds.length) return;
+    let list = examSequenceCache.get(examId);
+    if (!list) {
+        list = [];
+        examSequenceCache.set(examId, list);
+    }
+    list.push([hashSequence(assignedQuestionIds)]);
+    if (list.length > 200) list.shift();
+};
 
 export const getAppVersionConfig = (_req: Request, res: Response) => {
     res.status(200).json({ requiredVersion: REQUIRED_APP_VERSION });
@@ -360,6 +379,11 @@ export const getResults = async (req: Request, res: Response) => {
 
 export const getAllResults = async (req: Request, res: Response) => {
     try {
+        const parsedLimit = Number(req.query.limit);
+        const parsedOffset = Number(req.query.offset);
+        const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(parsedLimit, 2000) : 1000;
+        const offset = Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0;
+
         const { data, error } = await supabase
             .from('student_attempts')
             .select(`
@@ -369,7 +393,7 @@ export const getAllResults = async (req: Request, res: Response) => {
             `)
             .in('status', ['SUBMITTED', 'FORCE_SUBMITTED', 'ENDED_BY_ADMIN', 'AUTO_SUBMITTED'])
             .order('submission_time', { ascending: false })
-            .limit(100);
+            .range(offset, offset + limit - 1);
 
         if (error) throw error;
 
@@ -454,29 +478,54 @@ export const getLiveMonitoring = async (req: Request, res: Response) => {
         if (attErr) throw attErr;
 
         const memExam = liveExams.get(id);
+        const nowMs = Date.now();
+        const shouldHydrateAnswers = !memExam || !memExam.answersHydratedAt || (nowMs - memExam.answersHydratedAt > 30000);
 
         const attemptIds = (attempts || []).map(a => a.id);
-        const answerCounts: Record<string, number> = {};
-        if (attemptIds.length > 0) {
+        const answerSets = new Map<string, Set<string>>();
+        if (attemptIds.length > 0 && shouldHydrateAnswers) {
             const { data: ansData } = await supabase
                 .from('student_answers')
-                .select('attempt_id')
+                .select('attempt_id, question_id')
                 .in('attempt_id', attemptIds)
                 .not('selected_option', 'is', null);
 
             if (ansData) {
                 for (const ans of ansData) {
-                    answerCounts[ans.attempt_id] = (answerCounts[ans.attempt_id] || 0) + 1;
+                    let set = answerSets.get(ans.attempt_id);
+                    if (!set) {
+                        set = new Set<string>();
+                        answerSets.set(ans.attempt_id, set);
+                    }
+                    if (ans.question_id) set.add(ans.question_id);
                 }
+            }
+            if (memExam) {
+                memExam.answersHydratedAt = nowMs;
             }
         }
 
         const students = (attempts || []).map(a => {
             const memStudent = memExam?.students.get(a.id);
+            const dbCount = answerSets.get(a.id)?.size || 0;
+            const answered = shouldHydrateAnswers
+                ? Math.max(dbCount, memStudent?.answered || 0)
+                : (memStudent?.answered || 0);
+
+            // Hydrate memory map lazily when re-synced
+            if (memStudent && shouldHydrateAnswers && answerSets.has(a.id)) {
+                memStudent.answeredQuestionIds = answerSets.get(a.id);
+                memStudent.answered = answered;
+            }
+
             const label = a.submit_reason === 'network_lost' ? 'Network Lost' :
                           a.submit_reason === 'app_closed' ? 'App Closed' :
-                          a.submit_reason === 'timeout' ? 'Time Expired' : 
+                          a.submit_reason === 'timeout' ? 'Time Expired' :
                           (a.submit_reason && a.submit_reason !== 'normal' ? a.submit_reason : undefined);
+
+            const resolvedStatus = ['SUBMITTED', 'FORCE_SUBMITTED', 'AUTO_SUBMITTED', 'ENDED_BY_ADMIN'].includes(a.status)
+                ? a.status
+                : (memStudent?.status || a.status);
 
             return {
                 attemptId: a.id,
@@ -484,9 +533,9 @@ export const getLiveMonitoring = async (req: Request, res: Response) => {
                 rollNumber: a.roll_number,
                 socketId: memStudent?.socketId || a.socket_id,
                 joinedAt: a.join_time || a.created_at,
-                status: memStudent?.status || a.status,
+                status: resolvedStatus,
                 verificationStatus: memStudent?.verificationStatus || (a as any).verification_status || 'NOT_REQUIRED',
-                answered: Math.max(answerCounts[a.id] || 0, memStudent?.answered || 0),
+                answered,
                 reasonLabel: label
             };
         });
@@ -874,11 +923,23 @@ export const joinExam = async (req: Request, res: Response) => {
             isExistingAttempt = true;
             attemptId = attempt.id;
 
-            // Calculate remaining seconds accurately based on attempt's own start_time
+            // Calculate remaining seconds accurately based on attempt's own start_time (NO extra free seconds after expiry)
             if (attempt.start_time) {
                 const startMs = new Date(attempt.start_time).getTime();
                 const usedSec = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
-                remainingSeconds = Math.max(30, totalDurationSec - usedSec);
+                const rawRemaining = totalDurationSec - usedSec;
+                if (rawRemaining <= 0) {
+                    await finalizeAndSubmitAttempt({
+                        attemptId: attempt.id,
+                        examId: exam.id,
+                        reason: 'timeout',
+                    });
+                    return {
+                        blockedStatus: 403,
+                        blockedError: 'Your allotted examination time has expired and your attempt has been submitted.',
+                    };
+                }
+                remainingSeconds = rawRemaining;
             } else {
                 const nowISO = new Date().toISOString();
                 await supabase.from('student_attempts')
@@ -893,17 +954,19 @@ export const joinExam = async (req: Request, res: Response) => {
 
             let needsUpdate = false;
             const updatePayload: Record<string, any> = {};
+            let candidateOptionOrders = attempt.assigned_option_orders;
 
             if (rawAssignedIds.length > 0) {
                 assignedQuestionIds = rawAssignedIds;
             } else {
                 // First Start Exam after QR verification OR admin restart — initialize randomized questions once
-                let existingQuestionOrders: string[][] = [];
-                if (randomizeQuestions) {
+                let existingQuestionOrders: string[][] = examSequenceCache.get(exam.id) || [];
+                if (randomizeQuestions && existingQuestionOrders.length === 0 && allQuestions.length <= 10) {
                     const { data: priorAttempts } = await supabase
                         .from('student_attempts')
                         .select('assigned_question_ids')
-                        .eq('exam_id', exam.id);
+                        .eq('exam_id', exam.id)
+                        .limit(50);
                     if (priorAttempts) {
                         existingQuestionOrders = priorAttempts
                             .map((a: any) => a.assigned_question_ids)
@@ -918,14 +981,19 @@ export const joinExam = async (req: Request, res: Response) => {
                     existingQuestionOrders,
                 });
                 assignedQuestionIds = init.assignedQuestionIds;
+                candidateOptionOrders = init.assignedOptionOrders;
+                if (randomizeQuestions) {
+                    recordExamSequence(exam.id, assignedQuestionIds);
+                }
                 updatePayload.assigned_question_ids = assignedQuestionIds;
+                updatePayload.assigned_option_orders = candidateOptionOrders;
                 needsUpdate = true;
             }
 
             const reconciled = reconcileAttemptOptionOrders({
                 questionsById,
                 assignedQuestionIds,
-                persistedOptionOrders: attempt.assigned_option_orders,
+                persistedOptionOrders: candidateOptionOrders,
                 randomizeOptions,
             });
             assignedOptionOrders = reconciled.optionOrders;
@@ -991,13 +1059,14 @@ export const joinExam = async (req: Request, res: Response) => {
             }
         } else {
             // Fresh attempt (First time, or after Admin granted Re-attempt)
-            // Fetch existing question orders in this exam to avoid identical sequences across students
-            let existingQuestionOrders: string[][] = [];
-            if (randomizeQuestions) {
+            // Use bounded in-memory sequence cache (only hydrating from DB on cold cache for tiny quizzes)
+            let existingQuestionOrders: string[][] = examSequenceCache.get(exam.id) || [];
+            if (randomizeQuestions && existingQuestionOrders.length === 0 && allQuestions.length <= 10) {
                 const { data: priorAttempts } = await supabase
                     .from('student_attempts')
                     .select('assigned_question_ids')
-                    .eq('exam_id', exam.id);
+                    .eq('exam_id', exam.id)
+                    .limit(50);
                 if (priorAttempts) {
                     existingQuestionOrders = priorAttempts
                         .map((a: any) => a.assigned_question_ids)
@@ -1014,6 +1083,9 @@ export const joinExam = async (req: Request, res: Response) => {
             });
             assignedQuestionIds = generated.assignedQuestionIds;
             assignedOptionOrders = generated.assignedOptionOrders;
+            if (randomizeQuestions) {
+                recordExamSequence(exam.id, assignedQuestionIds);
+            }
 
             const nowISO = new Date().toISOString();
             const attemptInsert: Record<string, any> = {
