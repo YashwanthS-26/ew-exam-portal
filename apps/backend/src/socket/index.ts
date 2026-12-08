@@ -3,6 +3,7 @@ import * as jwt from 'jsonwebtoken';
 import { supabase } from '../config/supabase';
 import { getJwtSecret } from '../config/secrets';
 import { finalizeAndSubmitAttempt } from '../controllers/evaluationController';
+import { recordSecurityEvent, IncomingSecurityEventPayload } from '../controllers/securityController';
 import { validateAppVersion } from '../config/version';
 import { verifySubscribeSignature } from '../utils/qrVerification';
 
@@ -106,6 +107,17 @@ export const emitQrStatusToMonitor = (
 export const isAttemptQrSocketConnected = (attemptId: string): boolean => {
     const room = ioInstance?.sockets?.adapter?.rooms?.get(`qr_attempt:${attemptId}`);
     return Boolean(room && room.size > 0);
+};
+
+export const emitSecurityAlertToMonitor = (examId: string, alert: any) => {
+    ioInstance?.to(`monitor:${examId}`).emit('security_alert', alert);
+};
+
+export const emitSecurityAlertAckToMonitor = (
+    examId: string,
+    payload: { alertId: string; acknowledgedAt: string; acknowledgedBy: string | null }
+) => {
+    ioInstance?.to(`monitor:${examId}`).emit('security_alert_acknowledged', payload);
 };
 
 /**
@@ -833,6 +845,52 @@ export const setupSocketHandlers = (io: Server) => {
                 ...(clientResult ? { result: clientResult } : {}),
             });
         });
+
+        const handleStudentSecurityEvent = async (
+            payload: IncomingSecurityEventPayload & { type?: string; timestamp?: string },
+            callback?: (ack: { ok: boolean; eventId?: string; error?: string }) => void
+        ) => {
+            try {
+                const attemptId = String(socket.data.attemptId || payload?.attemptId || '').trim();
+                if (!attemptId) {
+                    callback?.({ ok: false, error: 'Attempt not bound' });
+                    return;
+                }
+                if (socket.data.attemptId && payload?.attemptId && socket.data.attemptId !== payload.attemptId) {
+                    callback?.({ ok: false, error: 'Attempt mismatch' });
+                    return;
+                }
+
+                const normalizedPayload: IncomingSecurityEventPayload = {
+                    eventId: payload?.eventId,
+                    attemptId,
+                    examId: socket.data.examId || payload?.examId,
+                    eventType: payload?.eventType || payload?.type,
+                    severity: payload?.severity,
+                    description: payload?.description,
+                    detectedAt: payload?.detectedAt || payload?.timestamp,
+                    metadata: payload?.metadata,
+                };
+
+                const outcome = await recordSecurityEvent({
+                    attemptId,
+                    boundExamId: socket.data.examId,
+                    payload: normalizedPayload,
+                });
+
+                callback?.({
+                    ok: outcome.ok,
+                    eventId: outcome.eventId,
+                    ...(outcome.error ? { error: outcome.error } : {}),
+                });
+            } catch (err) {
+                console.error('[SOCKET_SECURITY_EVENT] Error:', err);
+                callback?.({ ok: false, error: 'Internal server error' });
+            }
+        };
+
+        socket.on('security_event', handleStudentSecurityEvent);
+        socket.on('violation_logged', handleStudentSecurityEvent);
 
         socket.on('heartbeat', () => {
             socket.emit('heartbeat_ack', new Date().toISOString());

@@ -18,7 +18,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
     // Log a violation from renderer
     logViolation: (violationType: string) => ipcRenderer.send('log-violation', violationType),
 
-    // Listen for violations from main process
+    // Listen for structured security events from main process
+    onSecurityEvent: (callback: (event: any) => void) => {
+        ipcRenderer.on('exam-security-event', (_event, payload) => callback(payload));
+    },
+    removeSecurityEventListener: () => {
+        ipcRenderer.removeAllListeners('exam-security-event');
+    },
+
+    // Listen for violations from main process (legacy compatibility)
     onExamViolation: (callback: (violation: string) => void) => {
         ipcRenderer.on('exam-violation', (_event, violation) => callback(violation));
     },

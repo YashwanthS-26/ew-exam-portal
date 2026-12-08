@@ -13,6 +13,10 @@ import {
     revokeInvigilatorLink,
     rotateInvigilatorLink,
 } from '../controllers/qrController';
+import {
+    acknowledgeSecurityAlert,
+    getExamSecurityAlerts,
+} from '../controllers/securityController';
 import { authMiddleware } from '../middleware/authMiddleware';
 
 const router = Router();
@@ -63,5 +67,9 @@ router.get('/:id/invigilator-link', authMiddleware, getInvigilatorLink);
 router.post('/:id/invigilator-link/rotate', authMiddleware, rotateInvigilatorLink);
 router.post('/:id/invigilator-link/revoke', authMiddleware, revokeInvigilatorLink);
 router.post('/:id/qr-reset', authMiddleware, resetStudentQrVerification);
+
+// Admin Security Monitoring & Alert Acknowledgement
+router.get('/:id/security-alerts', authMiddleware, getExamSecurityAlerts);
+router.post('/:id/security-alerts/:alertId/acknowledge', authMiddleware, acknowledgeSecurityAlert);
 
 export default router;

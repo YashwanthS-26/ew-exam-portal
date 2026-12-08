@@ -20,8 +20,39 @@ import {
     Activity, 
     WifiOff, 
     AlertTriangle,
-    QrCode
+    QrCode,
+    ShieldAlert,
+    CheckCheck
 } from 'lucide-react';
+
+interface SecurityAlert {
+    id: string;
+    eventId: string;
+    examId: string;
+    attemptId: string;
+    studentName: string;
+    rollNumber: string;
+    eventType: string;
+    severity: 'LOW' | 'MEDIUM' | 'HIGH';
+    description: string;
+    detectedAt: string;
+    receivedAt: string;
+    acknowledgedAt: string | null;
+    acknowledgedBy: string | null;
+}
+
+const EVENT_TYPE_LABELS: Record<string, string> = {
+    FULLSCREEN_EXIT_ATTEMPT: 'Fullscreen Exit Attempt',
+    WINDOW_FOCUS_LOST: 'Window Focus Lost',
+    TAB_SWITCH_ATTEMPT: 'Tab Switch Attempt',
+    PROHIBITED_SHORTCUT_ATTEMPT: 'Prohibited Shortcut Attempt',
+    PROHIBITED_APPLICATION_DETECTED: 'Prohibited Application Detected',
+    PROHIBITED_PROCESS_STARTED: 'Prohibited Process Started',
+    COPILOT_LAUNCH_ATTEMPT: 'Copilot Launch Attempt',
+    COPILOT_PROCESS_DETECTED: 'Copilot Process Detected',
+    LOCKDOWN_VIOLATION: 'Lockdown Violation',
+    SECURITY_MONITOR_ERROR: 'Security Monitor Error',
+};
 
 interface Student {
     attemptId: string;
@@ -47,6 +78,11 @@ export default function LiveMonitoring() {
     const [granting, setGranting] = useState(false);
     const [resumeStudent, setResumeStudent] = useState<Student | null>(null);
     const [resuming, setResuming] = useState(false);
+    const [securityAlerts, setSecurityAlerts] = useState<SecurityAlert[]>([]);
+    const [alertFilter, setAlertFilter] = useState<'all' | 'unacknowledged' | 'acknowledged' | 'high'>('all');
+    const [alertStudentFilter, setAlertStudentFilter] = useState<string>('all');
+    const [alertTypeFilter, setAlertTypeFilter] = useState<string>('all');
+    const [acknowledgingId, setAcknowledgingId] = useState<string | null>(null);
 
     const { data: exam, isLoading } = useQuery({
         queryKey: ['exam', id],
@@ -73,6 +109,30 @@ export default function LiveMonitoring() {
         refetchInterval: 4000,
         enabled: !!id,
     });
+
+    const { data: initialAlertsData } = useQuery({
+        queryKey: ['security-alerts', id],
+        queryFn: async () => {
+            const { data } = await api.get(`/exams/${id}/security-alerts`);
+            return data as { alerts: SecurityAlert[]; unacknowledgedCount: number };
+        },
+        enabled: !!id,
+        refetchOnWindowFocus: false,
+    });
+
+    useEffect(() => {
+        if (!Array.isArray(initialAlertsData?.alerts)) return;
+        setSecurityAlerts(prev => {
+            const map = new Map<string, SecurityAlert>();
+            for (const a of initialAlertsData.alerts) map.set(a.id, a);
+            for (const a of prev) {
+                if (!map.has(a.id)) map.set(a.id, a);
+            }
+            return Array.from(map.values()).sort(
+                (a, b) => new Date(b.detectedAt).getTime() - new Date(a.detectedAt).getTime()
+            );
+        });
+    }, [initialAlertsData]);
 
     useEffect(() => {
         if (!liveData) return;
@@ -190,6 +250,27 @@ export default function LiveMonitoring() {
             });
         });
 
+        socket.on('security_alert', (alert: SecurityAlert) => {
+            if (!alert?.id) return;
+            setSecurityAlerts(prev => {
+                if (prev.some(a => a.id === alert.id || (a.eventId && a.eventId === alert.eventId))) {
+                    return prev;
+                }
+                return [alert, ...prev];
+            });
+        });
+
+        socket.on('security_alert_acknowledged', (ack: { alertId: string; acknowledgedAt: string; acknowledgedBy: string | null }) => {
+            if (!ack?.alertId) return;
+            setSecurityAlerts(prev =>
+                prev.map(a =>
+                    a.id === ack.alertId
+                        ? { ...a, acknowledgedAt: ack.acknowledgedAt, acknowledgedBy: ack.acknowledgedBy }
+                        : a
+                )
+            );
+        });
+
         return () => {
             socket.off('exam_live_snapshot');
             socket.off('student_joined');
@@ -197,6 +278,8 @@ export default function LiveMonitoring() {
             socket.off('student_progress');
             socket.off('exam:started');
             socket.off('student_qr_update');
+            socket.off('security_alert');
+            socket.off('security_alert_acknowledged');
             socketService.setMonitorExamId(null);
         };
     }, [exam?.exam_code, id]);
@@ -275,6 +358,42 @@ export default function LiveMonitoring() {
             toast.error(e.response?.data?.error || 'Failed to reset QR verification');
         }
     };
+
+    const handleAcknowledgeAlert = async (alertId: string) => {
+        if (!id || acknowledgingId) return;
+        setAcknowledgingId(alertId);
+        try {
+            const { data } = await api.post(`/exams/${id}/security-alerts/${alertId}/acknowledge`);
+            if (data?.alert) {
+                setSecurityAlerts(prev => prev.map(a => (a.id === alertId ? data.alert : a)));
+            }
+            toast.success('Security alert acknowledged');
+        } catch (e: any) {
+            toast.error(e.response?.data?.error || 'Failed to acknowledge alert');
+        } finally {
+            setAcknowledgingId(null);
+        }
+    };
+
+    const unacknowledgedAlertsCount = securityAlerts.filter(a => !a.acknowledgedAt).length;
+    const alertsByAttempt = new Map<string, { unack: number; highUnack: number }>();
+    for (const a of securityAlerts) {
+        if (!a.acknowledgedAt) {
+            const cur = alertsByAttempt.get(a.attemptId) || { unack: 0, highUnack: 0 };
+            cur.unack += 1;
+            if (a.severity === 'HIGH') cur.highUnack += 1;
+            alertsByAttempt.set(a.attemptId, cur);
+        }
+    }
+
+    const filteredSecurityAlerts = securityAlerts.filter(a => {
+        if (alertFilter === 'unacknowledged' && a.acknowledgedAt) return false;
+        if (alertFilter === 'acknowledged' && !a.acknowledgedAt) return false;
+        if (alertFilter === 'high' && a.severity !== 'HIGH') return false;
+        if (alertStudentFilter !== 'all' && a.attemptId !== alertStudentFilter) return false;
+        if (alertTypeFilter !== 'all' && a.eventType !== alertTypeFilter) return false;
+        return true;
+    });
 
     const sendAnnouncement = () => {
         if (!announcement.trim() || !id) return;
@@ -564,10 +683,33 @@ export default function LiveMonitoring() {
                                         </tr>
                                     </thead>
                                     <tbody className="divide-y divide-slate-100">
-                                        {filteredStudents.map(student => (
+                                        {filteredStudents.map(student => {
+                                            const alertStats = alertsByAttempt.get(student.attemptId);
+                                            return (
                                             <tr key={student.attemptId} className="hover:bg-slate-50 transition-colors">
                                                 <td className="px-6 py-4">
-                                                    <p className="text-sm font-semibold text-slate-900">{student.name}</p>
+                                                    <div className="flex items-center gap-2 flex-wrap">
+                                                        <p className="text-sm font-semibold text-slate-900">{student.name}</p>
+                                                        {alertStats && alertStats.unack > 0 && (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => {
+                                                                    setAlertStudentFilter(student.attemptId);
+                                                                    setAlertFilter('all');
+                                                                    document.getElementById('suspicious-activities')?.scrollIntoView({ behavior: 'smooth' });
+                                                                }}
+                                                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold border transition-colors ${
+                                                                    alertStats.highUnack > 0
+                                                                        ? 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100'
+                                                                        : 'bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100'
+                                                                }`}
+                                                                title="View student suspicious activities"
+                                                            >
+                                                                <ShieldAlert size={11} />
+                                                                {alertStats.unack} Alert{alertStats.unack > 1 ? 's' : ''}
+                                                            </button>
+                                                        )}
+                                                    </div>
                                                 </td>
                                                 <td className="px-6 py-4">
                                                     <code className="text-xs font-mono text-slate-600 bg-slate-100 px-2 py-1 rounded">{student.rollNumber}</code>
@@ -613,9 +755,157 @@ export default function LiveMonitoring() {
                                                     </div>
                                                 </td>
                                             </tr>
-                                        ))}
+                                            );
+                                        })}
                                     </tbody>
                                 </table>
+                            </div>
+                        )}
+                    </div>
+
+                    {/* Suspicious Activities Section */}
+                    <div id="suspicious-activities" className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden mt-8">
+                        <div className="px-6 py-4 border-b border-slate-100 bg-slate-50/70 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                            <div className="flex items-center gap-3">
+                                <div className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${unacknowledgedAlertsCount > 0 ? 'bg-red-50 text-red-600 border border-red-200' : 'bg-slate-100 text-slate-600 border border-slate-200'}`}>
+                                    <ShieldAlert size={18} />
+                                </div>
+                                <div>
+                                    <div className="flex items-center gap-2.5">
+                                        <h2 className="text-base font-bold text-slate-900">Suspicious Activities</h2>
+                                        <span className={`px-2 py-0.5 rounded-full text-xs font-bold border ${unacknowledgedAlertsCount > 0 ? 'bg-red-50 text-red-700 border-red-200' : 'bg-emerald-50 text-emerald-700 border-emerald-200'}`}>
+                                            {unacknowledgedAlertsCount} Unacknowledged
+                                        </span>
+                                    </div>
+                                    <p className="text-xs text-slate-500 mt-0.5">
+                                        Real-time security alerts persist until acknowledged by an administrator.
+                                    </p>
+                                </div>
+                            </div>
+
+                            <div className="flex items-center gap-2 flex-wrap">
+                                {[
+                                    { key: 'all', label: 'All' },
+                                    { key: 'unacknowledged', label: 'Unacknowledged' },
+                                    { key: 'acknowledged', label: 'Acknowledged' },
+                                    { key: 'high', label: 'High Severity' },
+                                ].map(tab => (
+                                    <button
+                                        key={tab.key}
+                                        type="button"
+                                        onClick={() => setAlertFilter(tab.key as any)}
+                                        className={`px-3 py-1.5 rounded-md text-xs font-semibold border transition-colors ${
+                                            alertFilter === tab.key
+                                                ? 'bg-slate-900 text-white border-slate-900'
+                                                : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                                        }`}
+                                    >
+                                        {tab.label}
+                                    </button>
+                                ))}
+
+                                <select
+                                    value={alertStudentFilter}
+                                    onChange={e => setAlertStudentFilter(e.target.value)}
+                                    className="bg-white border border-slate-200 text-slate-700 text-xs font-medium rounded-md px-2.5 py-1.5 focus:outline-none focus:ring-1 focus:ring-primary"
+                                >
+                                    <option value="all">All Students</option>
+                                    {students.map(s => (
+                                        <option key={s.attemptId} value={s.attemptId}>
+                                            {s.rollNumber} · {s.name}
+                                        </option>
+                                    ))}
+                                </select>
+
+                                <select
+                                    value={alertTypeFilter}
+                                    onChange={e => setAlertTypeFilter(e.target.value)}
+                                    className="bg-white border border-slate-200 text-slate-700 text-xs font-medium rounded-md px-2.5 py-1.5 focus:outline-none focus:ring-1 focus:ring-primary"
+                                >
+                                    <option value="all">All Event Types</option>
+                                    {Object.entries(EVENT_TYPE_LABELS).map(([k, label]) => (
+                                        <option key={k} value={k}>{label}</option>
+                                    ))}
+                                </select>
+                            </div>
+                        </div>
+
+                        {filteredSecurityAlerts.length === 0 ? (
+                            <div className="py-14 flex flex-col items-center justify-center text-center px-4">
+                                <CheckCircle size={36} strokeWidth={1.2} className="text-slate-300 mb-3" />
+                                <p className="text-sm font-medium text-slate-600">
+                                    {securityAlerts.length === 0
+                                        ? 'No suspicious activity detected for this examination.'
+                                        : 'No alerts match the selected filters.'}
+                                </p>
+                            </div>
+                        ) : (
+                            <div className="divide-y divide-slate-100 max-h-[460px] overflow-y-auto">
+                                {filteredSecurityAlerts.map(alert => {
+                                    const sevCls =
+                                        alert.severity === 'HIGH'
+                                            ? 'bg-red-50 text-red-700 border-red-200'
+                                            : alert.severity === 'MEDIUM'
+                                                ? 'bg-amber-50 text-amber-700 border-amber-200'
+                                                : 'bg-slate-100 text-slate-600 border-slate-200';
+                                    const isAck = Boolean(alert.acknowledgedAt);
+
+                                    return (
+                                        <div
+                                            key={alert.id}
+                                            className={`px-6 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-colors ${
+                                                isAck ? 'bg-slate-50/50 opacity-80' : 'bg-white'
+                                            }`}
+                                        >
+                                            <div className="space-y-1 min-w-0">
+                                                <div className="flex items-center gap-2 flex-wrap">
+                                                    <span className={`px-2 py-0.5 rounded text-[10px] font-bold border uppercase ${sevCls}`}>
+                                                        {alert.severity}
+                                                    </span>
+                                                    <span className="text-sm font-bold text-slate-900">
+                                                        {EVENT_TYPE_LABELS[alert.eventType] || alert.eventType}
+                                                    </span>
+                                                    <span className="text-xs font-mono bg-slate-100 text-slate-700 px-2 py-0.5 rounded border border-slate-200">
+                                                        {alert.rollNumber}
+                                                    </span>
+                                                    <span className="text-xs font-semibold text-slate-700">
+                                                        {alert.studentName}
+                                                    </span>
+                                                    {isAck ? (
+                                                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
+                                                            <CheckCheck size={12} /> Acknowledged
+                                                        </span>
+                                                    ) : (
+                                                        <span className="inline-flex items-center text-[11px] font-bold text-red-700 bg-red-50 border border-red-200 px-2 py-0.5 rounded-full">
+                                                            Unacknowledged
+                                                        </span>
+                                                    )}
+                                                </div>
+                                                <p className="text-xs text-slate-600 leading-relaxed">{alert.description}</p>
+                                                <div className="flex items-center gap-4 text-[11px] text-slate-400 font-medium">
+                                                    <span>Detected: {new Date(alert.detectedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</span>
+                                                    {alert.acknowledgedAt && (
+                                                        <span>Acknowledged: {new Date(alert.acknowledgedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</span>
+                                                    )}
+                                                </div>
+                                            </div>
+
+                                            <div className="shrink-0 flex items-center gap-2">
+                                                {!isAck && (
+                                                    <button
+                                                        type="button"
+                                                        disabled={acknowledgingId === alert.id}
+                                                        onClick={() => handleAcknowledgeAlert(alert.id)}
+                                                        className="px-3.5 py-2 bg-slate-900 hover:bg-black text-white text-xs font-semibold rounded-lg transition-colors flex items-center gap-1.5 disabled:opacity-60"
+                                                    >
+                                                        <CheckCheck size={14} />
+                                                        {acknowledgingId === alert.id ? 'Acknowledging...' : 'Acknowledge Alert'}
+                                                    </button>
+                                                )}
+                                            </div>
+                                        </div>
+                                    );
+                                })}
                             </div>
                         )}
                     </div>

@@ -1,7 +1,15 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { io, Socket } from 'socket.io-client';
-import { saveAnswerLocal, markAnswersSynced, getAllAnswersForAttempt, getPendingAnswers } from '../lib/db';
+import {
+    saveAnswerLocal,
+    markAnswersSynced,
+    getAllAnswersForAttempt,
+    getPendingAnswers,
+    queueSecurityEventLocal,
+    getQueuedSecurityEvents,
+    removeQueuedSecurityEvents,
+} from '../lib/db';
 import {
     Clock, CheckCircle2, Wifi, WifiOff, RefreshCcw,
     Bookmark, ChevronLeft, ChevronRight, AlertTriangle,
@@ -74,6 +82,9 @@ export default function ExamInterface() {
     const [showSubmitConfirm, setShowSubmitConfirm] = useState(false);
     const [violations, setViolations] = useState<string[]>([]);
     const [showViolationBanner, setShowViolationBanner] = useState(false);
+    const [violationBannerText, setViolationBannerText] = useState<string>(
+        'Security violation detected! This has been logged and reported to the teacher.'
+    );
     const [syncQueueSize, setSyncQueueSize] = useState(0);
     const [syncErrorBanner, setSyncErrorBanner] = useState<string | null>(null);
     const [isSubmitting, setIsSubmitting] = useState(false);
@@ -146,13 +157,105 @@ export default function ExamInterface() {
         });
     }, [session]);
 
+    const flushQueuedSecurityEvents = useCallback(async () => {
+        if (!session || submittedRef.current) return;
+        try {
+            const queued = await getQueuedSecurityEvents(session.attemptId);
+            if (queued.length === 0) return;
+
+            const res = await fetch(`${API_URL}/api/attempts/${session.attemptId}/security-events`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    events: queued.slice(0, 25).map(ev => ({
+                        eventId: ev.id,
+                        attemptId: ev.attemptId,
+                        examId: ev.examId,
+                        eventType: ev.eventType,
+                        severity: ev.severity,
+                        description: ev.description,
+                        detectedAt: ev.detectedAt,
+                        metadata: ev.metadata,
+                    })),
+                }),
+                signal: AbortSignal.timeout(7000),
+            });
+            if (res.ok) {
+                const data = await res.json().catch(() => ({}));
+                const ackIds: string[] = Array.isArray(data?.processedIds) ? data.processedIds : [];
+                if (ackIds.length > 0) {
+                    await removeQueuedSecurityEvents(ackIds);
+                }
+            }
+        } catch {
+            // Will retry on next reconnect / flush
+        }
+    }, [session]);
+
+    const handleSecurityEvent = useCallback(async (ev: {
+        id?: string;
+        eventType: string;
+        severity?: 'LOW' | 'MEDIUM' | 'HIGH';
+        description?: string;
+        detectedAt?: string;
+        metadata?: Record<string, any>;
+    }) => {
+        if (!session || submittedRef.current) return;
+        const eventId = ev.id || `${session.attemptId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const detectedAt = ev.detectedAt || new Date().toISOString();
+        const description = ev.description || 'Security violation detected! This has been logged and reported to the teacher.';
+
+        setViolations(prev => [...prev, ev.eventType]);
+        setViolationBannerText(description);
+        setShowViolationBanner(true);
+        setTimeout(() => setShowViolationBanner(false), 5000);
+
+        const record = {
+            id: eventId,
+            attemptId: session.attemptId,
+            examId: session.exam.id,
+            eventType: ev.eventType,
+            severity: ev.severity || 'MEDIUM',
+            description,
+            detectedAt,
+            metadata: ev.metadata,
+        };
+
+        await queueSecurityEventLocal(record).catch(() => {});
+
+        const socket = socketRef.current;
+        if (socket && socket.connected) {
+            socket.timeout(2500).emit('security_event', {
+                eventId,
+                attemptId: session.attemptId,
+                examId: session.exam.id,
+                eventType: record.eventType,
+                severity: record.severity,
+                description: record.description,
+                detectedAt: record.detectedAt,
+                metadata: record.metadata,
+            }, (err: any, ack?: { ok?: boolean; eventId?: string }) => {
+                if (!err && ack?.ok) {
+                    removeQueuedSecurityEvents([ack.eventId || eventId]).catch(() => {});
+                }
+            });
+        }
+    }, [session]);
+
     useEffect(() => {
         if (!session) return;
-        if (isElectron) {
-            (window as any).electronAPI.startLockdown();
-            (window as any).electronAPI.onExamViolation((violation: string) => {
-                handleViolation(violation);
-            });
+        const api = (window as any).electronAPI;
+        if (isElectron && api) {
+            api.startLockdown();
+            if (api.onSecurityEvent) {
+                api.onSecurityEvent((payload: any) => {
+                    handleSecurityEvent(payload);
+                });
+            } else if (api.onExamViolation) {
+                api.onExamViolation((violation: string) => {
+                    handleSecurityEvent({ eventType: violation });
+                });
+            }
         }
         const noCtxMenu = (e: MouseEvent) => e.preventDefault();
         const noSelect = (e: Event) => e.preventDefault();
@@ -161,27 +264,13 @@ export default function ExamInterface() {
         return () => {
             document.removeEventListener('contextmenu', noCtxMenu);
             document.removeEventListener('selectstart', noSelect);
-            if (isElectron) {
-                (window as any).electronAPI.removeViolationListener?.();
-                (window as any).electronAPI.endLockdown();
+            if (isElectron && api) {
+                api.removeSecurityEventListener?.();
+                api.removeViolationListener?.();
+                api.endLockdown();
             }
         };
-    }, [session, isElectron]);
-
-    const handleViolation = useCallback((type: string) => {
-        setViolations(prev => [...prev, type]);
-        setShowViolationBanner(true);
-        setTimeout(() => setShowViolationBanner(false), 5000);
-        const socket = socketRef.current;
-        if (socket && session) {
-            socket.emit('violation_logged', {
-                attemptId: session.attemptId,
-                examId: session.exam.id,
-                type,
-                timestamp: new Date().toISOString(),
-            });
-        }
-    }, [session]);
+    }, [session, isElectron, handleSecurityEvent]);
 
     useEffect(() => {
         if (!session) return;
@@ -228,8 +317,9 @@ export default function ExamInterface() {
                 attemptId: session.attemptId,
                 name: session.studentName,
                 rollNumber: session.rollNumber,
-                appVersion: session.appVersion || '1.2',
+                appVersion: session.appVersion || '1.3',
             });
+            flushQueuedSecurityEvents();
         });
         socket.on('connect_error', async () => {
             if (submittedRef.current) return;
@@ -886,7 +976,7 @@ export default function ExamInterface() {
             {showViolationBanner && (
                 <div className="bg-red-50 border-b border-red-200 px-6 py-3 flex items-center gap-3 shrink-0">
                     <AlertTriangle className="text-red-600" size={18} />
-                    <p className="text-red-900 text-sm font-bold">Security violation detected! This has been logged and reported to the teacher.</p>
+                    <p className="text-red-900 text-sm font-bold">{violationBannerText}</p>
                     <button onClick={() => setShowViolationBanner(false)} className="ml-auto text-red-500 hover:text-red-700"><X size={16}/></button>
                 </div>
             )}

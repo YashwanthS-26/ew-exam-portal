@@ -26,6 +26,9 @@ const FORBIDDEN_LABELS: Record<string, string> = {
     chatgpt: 'ChatGPT',
     claude: 'Claude AI',
     gemini: 'Gemini AI',
+    copilotapp: 'Microsoft Copilot',
+    perplexity: 'Perplexity AI',
+    poe: 'Poe AI',
     copilot: 'Microsoft Copilot',
     cursor: 'Cursor AI',
     windsurf: 'Windsurf',
@@ -67,10 +70,10 @@ export default function StudentWelcome() {
     const [screen, setScreen] = useState<Screen>(isElectron ? 'scan' : 'code');
     const [blockedApps, setBlockedApps] = useState<string[]>([]);
     const [scanning, setScanning] = useState(false);
-    const [clientAppVersion, setClientAppVersion] = useState<string>('1.2');
+    const [clientAppVersion, setClientAppVersion] = useState<string>('1.3');
     const [versionDetails, setVersionDetails] = useState({
-        requiredVersion: '1.2',
-        installedVersion: '1.2',
+        requiredVersion: '1.3',
+        installedVersion: '1.3',
     });
 
     // Step 1: exam code
@@ -181,7 +184,7 @@ export default function StudentWelcome() {
             if (!res.ok) {
                 if (data.error === 'Application Update Required' || data.required_version) {
                     setVersionDetails({
-                        requiredVersion: data.required_version || '1.2',
+                        requiredVersion: data.required_version || '1.3',
                         installedVersion: data.installed_version || clientAppVersion || 'Unknown',
                     });
                     setScreen('version_error');
@@ -243,7 +246,7 @@ export default function StudentWelcome() {
             if (!res.ok) {
                 if (data.error === 'Application Update Required' || data.required_version) {
                     setVersionDetails({
-                        requiredVersion: data.required_version || '1.2',
+                        requiredVersion: data.required_version || '1.3',
                         installedVersion: data.installed_version || clientAppVersion || 'Unknown',
                     });
                     setScreen('version_error');
