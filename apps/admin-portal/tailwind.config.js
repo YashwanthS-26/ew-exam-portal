@@ -31,16 +31,6 @@ export default {
         "2xl": "1rem",
         full: "9999px",
       },
-      spacing: {
-        "container-max": "1280px",
-        lg: "40px",
-        xl: "64px",
-        base: "4px",
-        md: "24px",
-        sm: "16px",
-        gutter: "24px",
-        xs: "8px",
-      },
       fontFamily: {
         sans: ["Inter", "sans-serif"],
       },

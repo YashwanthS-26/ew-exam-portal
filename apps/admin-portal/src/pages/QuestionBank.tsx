@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { useNavigate, useParams } from 'react-router-dom';
 import toast from 'react-hot-toast';
 import api from '../lib/api';
@@ -443,8 +444,8 @@ export default function QuestionBank() {
                 />
             )}
 
-            {showDeleteAllModal && categoryId && (
-                <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+            {showDeleteAllModal && categoryId && createPortal(
+                <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm z-[100] flex items-center justify-center p-4">
                     <div className="bg-white rounded-xl shadow-xl border border-slate-200 w-full max-w-md overflow-hidden">
                         <div className="px-6 py-4 border-b border-slate-100 flex items-center gap-2.5 bg-red-50/50">
                             <Trash2 size={18} className="text-red-600" />
@@ -477,7 +478,8 @@ export default function QuestionBank() {
                             </button>
                         </div>
                     </div>
-                </div>
+                </div>,
+                document.body
             )}
         </div>
     );
