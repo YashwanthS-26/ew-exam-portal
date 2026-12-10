@@ -3,7 +3,8 @@ import {
     createExam, getExams, getExam, publishExam, getStats,
     addQuestions, getExamQuestions, updateExam, getResults, getAllResults,
     deleteExam, addSingleQuestion, deleteSingleQuestion, joinExam,
-    validateExam, grantReattempt, resumeExam, getLiveMonitoring, getAppVersionConfig
+    validateExam, grantReattempt, resumeExam, getLiveMonitoring, getAppVersionConfig,
+    deleteExamResult, applyGraceMarks, addExamTime
 } from '../controllers/examController';
 import {
     getInvigilatorLink,
@@ -52,9 +53,12 @@ router.delete('/:id/questions/:qid', authMiddleware, deleteSingleQuestion);
 
 // Results
 router.get('/:id/results', authMiddleware, getResults);
+router.delete('/:id/results/:resultId', authMiddleware, deleteExamResult);
+router.post('/:id/results/grace-marks', authMiddleware, applyGraceMarks);
 
-// Live Monitoring
+// Live Monitoring & Time Extension
 router.get('/:id/monitoring', authMiddleware, getLiveMonitoring);
+router.post('/:id/extend-time', authMiddleware, addExamTime);
 
 // Grant re-attempt to a student
 router.post('/:id/reattempt', authMiddleware, grantReattempt);

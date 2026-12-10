@@ -70,10 +70,10 @@ export default function StudentWelcome() {
     const [screen, setScreen] = useState<Screen>(isElectron ? 'scan' : 'code');
     const [blockedApps, setBlockedApps] = useState<string[]>([]);
     const [scanning, setScanning] = useState(false);
-    const [clientAppVersion, setClientAppVersion] = useState<string>('1.3');
+    const [clientAppVersion, setClientAppVersion] = useState<string>('1.35');
     const [versionDetails, setVersionDetails] = useState({
-        requiredVersion: '1.3',
-        installedVersion: '1.3',
+        requiredVersion: '1.35',
+        installedVersion: '1.35',
     });
 
     // Step 1: exam code
@@ -184,7 +184,7 @@ export default function StudentWelcome() {
             if (!res.ok) {
                 if (data.error === 'Application Update Required' || data.required_version) {
                     setVersionDetails({
-                        requiredVersion: data.required_version || '1.3',
+                        requiredVersion: data.required_version || '1.35',
                         installedVersion: data.installed_version || clientAppVersion || 'Unknown',
                     });
                     setScreen('version_error');
@@ -199,6 +199,8 @@ export default function StudentWelcome() {
                 exam: data.exam,
                 questions: data.questions,
                 remaining_seconds: data.remaining_seconds !== undefined ? data.remaining_seconds : (data.exam.duration_minutes * 60),
+                last_question_index: typeof data.last_question_index === 'number' ? data.last_question_index : 0,
+                delivered_notifications: Array.isArray(data.delivered_notifications) ? data.delivered_notifications : [],
                 studentName: name.trim(),
                 rollNumber: registerNumber.trim(),
                 department: department.trim(),
@@ -246,7 +248,7 @@ export default function StudentWelcome() {
             if (!res.ok) {
                 if (data.error === 'Application Update Required' || data.required_version) {
                     setVersionDetails({
-                        requiredVersion: data.required_version || '1.3',
+                        requiredVersion: data.required_version || '1.35',
                         installedVersion: data.installed_version || clientAppVersion || 'Unknown',
                     });
                     setScreen('version_error');

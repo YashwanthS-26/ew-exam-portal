@@ -83,6 +83,17 @@ export const evaluateExam = async (attemptId: string, reason: string = 'normal')
                 .eq('id', attemptId)
                 .in('status', ['WAITING', 'IN_PROGRESS', 'DISCONNECTED']);
 
+            // If soft-deleted by admin, never recreate result automatically on background submit
+            if (existingResult.deleted_at) {
+                return {
+                    success: true,
+                    message: 'Attempt finalized (result previously deleted by admin)',
+                    alreadyEvaluated: true,
+                    examId: attempt.exam_id,
+                    showResultsToStudents: false,
+                };
+            }
+
             return formatExistingResult(existingResult, attempt.exam_id, showResults);
         }
 
@@ -160,19 +171,30 @@ export const evaluateExam = async (attemptId: string, reason: string = 'normal')
         const rawPct = maxPossibleMarks > 0 ? (totalMarks / maxPossibleMarks) * 100 : 0;
         const roundedPct = Number(rawPct.toFixed(2));
 
-        const { error: resultError } = await supabase
+        const resultRow: Record<string, any> = {
+            attempt_id: attemptId,
+            exam_id: attempt.exam_id,
+            correct_count: correctCount,
+            wrong_count: wrongCount,
+            skipped_count: skippedCount,
+            total_marks: maxPossibleMarks,
+            negative_marks: negativeMarksTotal,
+            original_score: totalMarks,
+            grace_marks: 0,
+            final_score: totalMarks,
+            percentage: roundedPct,
+        };
+
+        let { error: resultError } = await supabase
             .from('results')
-            .insert([{
-                attempt_id: attemptId,
-                exam_id: attempt.exam_id,
-                correct_count: correctCount,
-                wrong_count: wrongCount,
-                skipped_count: skippedCount,
-                total_marks: maxPossibleMarks,
-                negative_marks: negativeMarksTotal,
-                final_score: totalMarks,
-                percentage: roundedPct,
-            }]);
+            .insert([resultRow]);
+
+        if (resultError && resultError.code === '42703') {
+            delete resultRow.original_score;
+            delete resultRow.grace_marks;
+            const retry = await supabase.from('results').insert([resultRow]);
+            resultError = retry.error;
+        }
 
         if (resultError) {
             // Concurrent submission won the unique constraint (attempt_id) — handle idempotently!

@@ -1,5 +1,5 @@
 // Authoritative application version configuration
-export const REQUIRED_APP_VERSION = process.env.REQUIRED_APP_VERSION || '1.3';
+export const REQUIRED_APP_VERSION = process.env.REQUIRED_APP_VERSION || '1.35';
 
 /**
  * Normalizes version strings for reliable comparison.

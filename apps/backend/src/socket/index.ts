@@ -190,6 +190,104 @@ export const emitAttemptSubmittedToAdmins = (params: {
     });
 };
 
+export interface TimerExtensionBroadcastItem {
+    attemptId: string;
+    addedSeconds: number;
+    newRemainingSeconds: number;
+    totalExtraSeconds: number;
+}
+
+/**
+ * Broadcasts authoritative timer extension updates to targeted students and monitoring admins.
+ */
+export const emitTimerExtendedToAttempts = (
+    examId: string,
+    updates: TimerExtensionBroadcastItem[]
+) => {
+    if (!ioInstance || updates.length === 0) return;
+
+    for (const item of updates) {
+        ioInstance.to(`attempt:${item.attemptId}`).emit('timer_extended', {
+            attemptId: item.attemptId,
+            examId,
+            addedSeconds: item.addedSeconds,
+            newRemainingSeconds: item.newRemainingSeconds,
+            totalExtraSeconds: item.totalExtraSeconds,
+        });
+    }
+
+    ioInstance.to(`monitor:${examId}`).emit('exam_timers_updated', {
+        examId,
+        updates,
+    });
+};
+
+/**
+ * Updates live memory map and broadcasts student status change when admin resumes a student.
+ */
+export const emitStudentResumedToMonitor = (
+    examId: string,
+    attemptId: string,
+    status: string = 'WAITING'
+) => {
+    const exam = liveExams.get(examId);
+    if (exam) {
+        const student = exam.students.get(attemptId);
+        if (student) {
+            student.status = status;
+            student.reasonLabel = undefined;
+        }
+    }
+    ioInstance?.to(`monitor:${examId}`).emit('student_update', {
+        attemptId,
+        status,
+        reasonLabel: undefined,
+    });
+};
+
+/**
+ * Computes and returns exact remaining seconds at the moment an active attempt is paused/ended/disconnected.
+ */
+async function computeSuspendedRemainingSeconds(attemptId: string): Promise<number | null> {
+    try {
+        let { data: att, error } = await supabase
+            .from('student_attempts')
+            .select('exam_id, status, start_time, extra_seconds, preserved_remaining_seconds')
+            .eq('id', attemptId)
+            .maybeSingle();
+
+        if (error && error.code === '42703') {
+            const retry = await supabase
+                .from('student_attempts')
+                .select('exam_id, status, start_time')
+                .eq('id', attemptId)
+                .maybeSingle();
+            att = retry.data as any;
+        }
+        if (!att) return null;
+
+        if (att.status === 'WAITING' && typeof (att as any).preserved_remaining_seconds === 'number') {
+            return Math.max(0, Number((att as any).preserved_remaining_seconds));
+        }
+
+        if (!att.start_time || !att.exam_id) return null;
+
+        const { data: examRow } = await supabase
+            .from('exams')
+            .select('duration_minutes')
+            .eq('id', att.exam_id)
+            .maybeSingle();
+
+        const baseSec = ((examRow?.duration_minutes) || 30) * 60;
+        const extraSec = Number((att as any).extra_seconds || 0);
+        const startMs = new Date(att.start_time).getTime();
+        const usedSec = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
+        return Math.max(0, (baseSec + extraSec) - usedSec);
+    } catch {
+        return null;
+    }
+}
+
 const requireAdminSocket = (socket: Socket, eventName: string): boolean => {
     if (socket.data?.isAdmin) return true;
     console.warn(`[SOCKET_AUTH] Blocked unauthorized admin event "${eventName}" from socket ${socket.id}`);
@@ -482,15 +580,34 @@ export const setupSocketHandlers = (io: Server) => {
         socket.on('end_student', async (payload: { attemptId: string; socketId: string; examId: string }) => {
             if (!requireAdminSocket(socket, 'end_student')) return;
             if (!payload?.attemptId) return;
-            await supabase
+            const nowISO = new Date().toISOString();
+            const remainingSec = await computeSuspendedRemainingSeconds(payload.attemptId);
+            const endPayload: Record<string, any> = {
+                status: 'ENDED_BY_ADMIN',
+                last_active_at: nowISO,
+            };
+            if (remainingSec !== null) {
+                endPayload.preserved_remaining_seconds = remainingSec;
+            }
+            const { error: endErr } = await supabase
                 .from('student_attempts')
-                .update({ status: 'ENDED_BY_ADMIN' })
+                .update(endPayload)
                 .eq('id', payload.attemptId);
+            if (endErr && endErr.code === '42703') {
+                await supabase
+                    .from('student_attempts')
+                    .update({ status: 'ENDED_BY_ADMIN' })
+                    .eq('id', payload.attemptId);
+            }
             if (payload.socketId) {
                 io.to(payload.socketId).emit('end_student');
             }
+            io.to(`attempt:${payload.attemptId}`).emit('end_student');
             const exam = liveExams.get(payload.examId);
-            if (exam) exam.students.delete(payload.attemptId);
+            if (exam) {
+                const st = exam.students.get(payload.attemptId);
+                if (st) st.status = 'ENDED_BY_ADMIN';
+            }
             io.to(`monitor:${payload.examId}`).emit('student_update', { attemptId: payload.attemptId, status: 'ENDED_BY_ADMIN' });
         });
 
@@ -684,11 +801,19 @@ export const setupSocketHandlers = (io: Server) => {
             socket.data.attemptId = payload.attemptId;
             socket.data.examId = payload.examId;
             socket.join(`exam:${payload.examId}`);
+            socket.join(`attempt:${payload.attemptId}`);
 
-            await supabase.from('student_attempts')
-                .update({ socket_id: socket.id, status: 'IN_PROGRESS' })
+            const nowISO = new Date().toISOString();
+            const { error: joinUpdErr } = await supabase.from('student_attempts')
+                .update({ socket_id: socket.id, status: 'IN_PROGRESS', last_active_at: nowISO })
                 .eq('id', payload.attemptId)
                 .in('status', ['WAITING', 'IN_PROGRESS', 'DISCONNECTED']);
+            if (joinUpdErr && joinUpdErr.code === '42703') {
+                await supabase.from('student_attempts')
+                    .update({ socket_id: socket.id, status: 'IN_PROGRESS' })
+                    .eq('id', payload.attemptId)
+                    .in('status', ['WAITING', 'IN_PROGRESS', 'DISCONNECTED']);
+            }
 
             // Get accurate answered set from DB in case of reconnect
             const { data: ansData } = await supabase
@@ -905,11 +1030,29 @@ export const setupSocketHandlers = (io: Server) => {
                 .maybeSingle();
 
             if (data && !TERMINAL_ATTEMPT_STATUSES.has(data.status)) {
-                await supabase
+                const nowISO = new Date().toISOString();
+                const remainingSec = data.status === 'IN_PROGRESS'
+                    ? await computeSuspendedRemainingSeconds(data.id)
+                    : null;
+                const discPayload: Record<string, any> = {
+                    status: 'DISCONNECTED',
+                    last_active_at: nowISO,
+                };
+                if (remainingSec !== null) {
+                    discPayload.preserved_remaining_seconds = remainingSec;
+                }
+                const { error: discErr } = await supabase
                     .from('student_attempts')
-                    .update({ status: 'DISCONNECTED' })
+                    .update(discPayload)
                     .eq('id', data.id)
                     .in('status', ['WAITING', 'IN_PROGRESS']);
+                if (discErr && discErr.code === '42703') {
+                    await supabase
+                        .from('student_attempts')
+                        .update({ status: 'DISCONNECTED' })
+                        .eq('id', data.id)
+                        .in('status', ['WAITING', 'IN_PROGRESS']);
+                }
 
                 io.to('admin_room').emit('student_disconnected', { attemptId: data.id, socketId: socket.id });
 

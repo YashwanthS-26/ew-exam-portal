@@ -40,6 +40,10 @@ export default function QuestionBank() {
     const [newCategoryName, setNewCategoryName] = useState('');
     const [creatingCategory, setCreatingCategory] = useState(false);
 
+    // Delete All in Category modal state
+    const [showDeleteAllModal, setShowDeleteAllModal] = useState(false);
+    const [deletingAll, setDeletingAll] = useState(false);
+
     const fetchData = async () => {
         setLoading(true);
         try {
@@ -98,6 +102,21 @@ export default function QuestionBank() {
         } catch (err) {
             toast.error('Failed to delete category');
         }
+    };
+
+    const handleDeleteAllInCategory = async () => {
+        if (!categoryId) return;
+        setDeletingAll(true);
+        try {
+            const { data } = await api.delete(`/question-bank/categories/${categoryId}/questions`);
+            toast.success(data.message || 'All questions in this category deleted.');
+            setShowDeleteAllModal(false);
+            setQuestions([]);
+            await fetchData();
+        } catch (err: any) {
+            toast.error(err.response?.data?.error || 'Failed to delete category questions');
+        }
+        setDeletingAll(false);
     };
 
     const handleDeleteQuestion = async (id: string) => {
@@ -191,6 +210,13 @@ export default function QuestionBank() {
                 <div className="flex items-center gap-3">
                     {categoryId ? (
                         <>
+                            <button 
+                                onClick={() => setShowDeleteAllModal(true)}
+                                disabled={questions.length === 0}
+                                className="text-sm font-medium text-red-700 bg-red-50 border border-red-200 hover:bg-red-100 px-3.5 py-2 rounded-md transition-colors shadow-sm flex items-center gap-2 disabled:opacity-40"
+                            >
+                                <Trash2 size={16} /> Delete All
+                            </button>
                             <button 
                                 onClick={exportToCSV}
                                 className="text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 px-4 py-2 rounded-md transition-colors shadow-sm flex items-center gap-2 hidden md:flex"
@@ -415,6 +441,43 @@ export default function QuestionBank() {
                         fetchData();
                     }}
                 />
+            )}
+
+            {showDeleteAllModal && categoryId && (
+                <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+                    <div className="bg-white rounded-xl shadow-xl border border-slate-200 w-full max-w-md overflow-hidden">
+                        <div className="px-6 py-4 border-b border-slate-100 flex items-center gap-2.5 bg-red-50/50">
+                            <Trash2 size={18} className="text-red-600" />
+                            <h3 className="text-base font-bold text-slate-900">Delete All Questions in Category?</h3>
+                        </div>
+                        <div className="p-6 space-y-3">
+                            <p className="text-sm text-slate-700">
+                                You are about to permanently delete <strong>{questions.length}</strong> question(s) from category{' '}
+                                <strong>{categoryId === 'uncategorized' ? 'Uncategorized' : (activeCategory?.name || 'this category')}</strong>.
+                            </p>
+                            <p className="text-xs text-slate-500">
+                                This removes all questions in this category from the Question Bank. Other categories and exams that already imported these questions are not affected.
+                            </p>
+                        </div>
+                        <div className="bg-slate-50 px-6 py-4 border-t border-slate-100 flex justify-end gap-3">
+                            <button
+                                type="button"
+                                onClick={() => setShowDeleteAllModal(false)}
+                                className="px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-200 rounded-lg transition-colors"
+                            >
+                                Cancel
+                            </button>
+                            <button
+                                type="button"
+                                disabled={deletingAll}
+                                onClick={handleDeleteAllInCategory}
+                                className="px-4 py-2 text-sm font-semibold bg-red-600 text-white rounded-lg hover:bg-red-700 transition-colors disabled:opacity-50"
+                            >
+                                {deletingAll ? 'Deleting...' : `Delete All (${questions.length})`}
+                            </button>
+                        </div>
+                    </div>
+                </div>
             )}
         </div>
     );

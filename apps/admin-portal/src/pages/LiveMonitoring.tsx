@@ -22,7 +22,8 @@ import {
     AlertTriangle,
     QrCode,
     ShieldAlert,
-    CheckCheck
+    CheckCheck,
+    Clock
 } from 'lucide-react';
 
 interface SecurityAlert {
@@ -63,6 +64,7 @@ interface Student {
     status: 'WAITING' | 'IN_PROGRESS' | 'SUBMITTED' | 'DISCONNECTED' | 'ENDED_BY_ADMIN';
     verificationStatus?: 'NOT_REQUIRED' | 'PENDING' | 'SCANNED' | 'APPROVED' | 'REJECTED' | 'EXPIRED';
     answered: number;
+    extraSeconds?: number;
     reasonLabel?: string;
 }
 
@@ -83,6 +85,12 @@ export default function LiveMonitoring() {
     const [alertStudentFilter, setAlertStudentFilter] = useState<string>('all');
     const [alertTypeFilter, setAlertTypeFilter] = useState<string>('all');
     const [acknowledgingId, setAcknowledgingId] = useState<string | null>(null);
+
+    // Extend Exam Time modal state
+    const [extendTarget, setExtendTarget] = useState<{ scope: 'all' | 'student'; student?: Student } | null>(null);
+    const [extendMinutes, setExtendMinutes] = useState('10');
+    const [extendReason, setExtendReason] = useState('');
+    const [extendingTime, setExtendingTime] = useState(false);
 
     const { data: exam, isLoading } = useQuery({
         queryKey: ['exam', id],
@@ -271,6 +279,16 @@ export default function LiveMonitoring() {
             );
         });
 
+        socket.on('exam_timers_updated', (data: { examId: string; updates: Array<{ attemptId: string; addedSeconds: number; totalExtraSeconds: number }> }) => {
+            if (!data?.updates?.length) return;
+            const updateMap = new Map(data.updates.map(u => [u.attemptId, u.totalExtraSeconds]));
+            setStudents(prev => prev.map(s =>
+                updateMap.has(s.attemptId)
+                    ? { ...s, extraSeconds: updateMap.get(s.attemptId) }
+                    : s
+            ));
+        });
+
         return () => {
             socket.off('exam_live_snapshot');
             socket.off('student_joined');
@@ -280,6 +298,7 @@ export default function LiveMonitoring() {
             socket.off('student_qr_update');
             socket.off('security_alert');
             socket.off('security_alert_acknowledged');
+            socket.off('exam_timers_updated');
             socketService.setMonitorExamId(null);
         };
     }, [exam?.exam_code, id]);
@@ -346,6 +365,36 @@ export default function LiveMonitoring() {
             toast.error(e.response?.data?.error || 'Failed to grant resume');
         }
         setResuming(false);
+    };
+
+    const handleExtendTimeSubmit = async (e: React.FormEvent) => {
+        e.preventDefault();
+        if (!extendTarget || !id) return;
+        const mins = Number(extendMinutes);
+        if (!Number.isInteger(mins) || mins < 1 || mins > 180) {
+            toast.error('Enter a whole number of minutes between 1 and 180.');
+            return;
+        }
+        setExtendingTime(true);
+        try {
+            const { data } = await api.post(`/exams/${id}/extend-time`, {
+                scope: extendTarget.scope,
+                additionalMinutes: mins,
+                attemptId: extendTarget.student?.attemptId,
+                rollNumber: extendTarget.student?.rollNumber,
+                reason: extendReason.trim() || undefined,
+            });
+            toast.success(data.message || `Added ${mins} minute(s) successfully!`);
+            if (Array.isArray(data.updates) && data.updates.length > 0) {
+                const map = new Map<string, number>(data.updates.map((u: any) => [u.attemptId, u.totalExtraSeconds]));
+                setStudents(prev => prev.map(s => map.has(s.attemptId) ? { ...s, extraSeconds: map.get(s.attemptId) } : s));
+            }
+            setExtendTarget(null);
+            setExtendReason('');
+        } catch (err: any) {
+            toast.error(err.response?.data?.error || 'Failed to extend exam time');
+        }
+        setExtendingTime(false);
     };
 
     const handleResetQr = async (student: Student) => {
@@ -445,6 +494,11 @@ export default function LiveMonitoring() {
                         ⚡ {student.reasonLabel}
                     </span>
                 )}
+                {(student.extraSeconds || 0) > 0 && (
+                    <span className="text-[10px] text-indigo-700 font-semibold bg-indigo-50 px-1.5 py-0.5 rounded-sm border border-indigo-200 inline-flex items-center gap-1">
+                        <Clock size={10} /> +{Math.round((student.extraSeconds || 0) / 60)}m ext
+                    </span>
+                )}
             </div>
         );
     };
@@ -497,6 +551,17 @@ export default function LiveMonitoring() {
                             <button onClick={() => setShowAnnouncement(true)} className="bg-white border border-slate-200 text-slate-700 text-sm font-medium py-2 px-4 rounded-md hover:bg-slate-50 transition-colors flex items-center gap-2 shadow-sm">
                                 <Megaphone size={16} />
                                 <span className="hidden sm:inline">Announce</span>
+                            </button>
+                            <button
+                                onClick={() => {
+                                    setExtendTarget({ scope: 'all' });
+                                    setExtendMinutes('10');
+                                    setExtendReason('');
+                                }}
+                                className="bg-indigo-50 border border-indigo-200 text-indigo-700 text-sm font-semibold py-2 px-4 rounded-md hover:bg-indigo-100 transition-colors flex items-center gap-2 shadow-sm"
+                            >
+                                <Clock size={16} />
+                                <span className="hidden sm:inline">Add Time</span>
                             </button>
                             <button onClick={() => navigate(`/exams/${id}/results`)} className="bg-white border border-primary text-primary text-sm font-medium py-2 px-4 rounded-md hover:bg-slate-100 transition-colors flex items-center gap-2 shadow-sm">
                                 <BarChart2 size={16} />
@@ -573,6 +638,77 @@ export default function LiveMonitoring() {
                             </button>
                         </div>
                     </div>
+                </div>,
+                document.body
+            )}
+
+            {/* Extend Exam Time Modal */}
+            {extendTarget && createPortal(
+                <div className="fixed inset-0 bg-slate-900/40 z-[100] flex items-center justify-center p-4 backdrop-blur-sm">
+                    <form onSubmit={handleExtendTimeSubmit} className="bg-white rounded-xl shadow-xl border border-slate-200 flex flex-col w-[90vw] max-w-md overflow-hidden">
+                        <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
+                            <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                                <Clock size={18} className="text-indigo-600" />
+                                {extendTarget.scope === 'all' ? 'Add Exam Time (All Active Students)' : `Add Exam Time — ${extendTarget.student?.name}`}
+                            </h3>
+                            <button type="button" onClick={() => setExtendTarget(null)} className="text-slate-400 hover:text-slate-600">
+                                <X size={18} />
+                            </button>
+                        </div>
+                        <div className="p-6 space-y-4">
+                            <p className="text-xs text-slate-600 leading-relaxed">
+                                {extendTarget.scope === 'all'
+                                    ? 'Extends remaining exam duration for all currently active, waiting, or disconnected students. Already submitted or ended attempts are excluded.'
+                                    : `Adds extra exam minutes specifically for ${extendTarget.student?.name} (${extendTarget.student?.rollNumber}).`}
+                            </p>
+                            <div>
+                                <label className="block text-xs font-semibold text-slate-600 mb-1.5">Additional Minutes (1–180)</label>
+                                <div className="flex gap-2 mb-2">
+                                    {[5, 10, 15, 30].map(m => (
+                                        <button
+                                            key={m}
+                                            type="button"
+                                            onClick={() => setExtendMinutes(String(m))}
+                                            className={`px-3 py-1.5 rounded-md text-xs font-semibold border ${extendMinutes === String(m) ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'}`}
+                                        >
+                                            +{m}m
+                                        </button>
+                                    ))}
+                                </div>
+                                <input
+                                    type="number"
+                                    min="1"
+                                    max="180"
+                                    required
+                                    value={extendMinutes}
+                                    onChange={e => setExtendMinutes(e.target.value)}
+                                    className="w-full px-3 py-2 text-sm font-semibold border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                                />
+                            </div>
+                            <div>
+                                <label className="block text-xs font-semibold text-slate-600 mb-1.5">Reason (Optional)</label>
+                                <input
+                                    type="text"
+                                    value={extendReason}
+                                    onChange={e => setExtendReason(e.target.value)}
+                                    placeholder="e.g. Network downtime compensation"
+                                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                                />
+                            </div>
+                        </div>
+                        <div className="px-6 py-4 border-t border-slate-100 bg-slate-50 flex justify-end gap-3">
+                            <button type="button" onClick={() => setExtendTarget(null)} className="text-sm font-medium text-slate-600 px-4 py-2 rounded-md hover:bg-slate-200 transition-colors">
+                                Cancel
+                            </button>
+                            <button
+                                type="submit"
+                                disabled={extendingTime}
+                                className="bg-indigo-600 text-white text-sm font-semibold px-5 py-2 rounded-md hover:bg-indigo-700 shadow-sm transition-colors disabled:opacity-60"
+                            >
+                                {extendingTime ? 'Extending...' : 'Add Time'}
+                            </button>
+                        </div>
+                    </form>
                 </div>,
                 document.body
             )}
@@ -736,7 +872,20 @@ export default function LiveMonitoring() {
                                                                 <CheckCircle size={18} />
                                                             </button>
                                                         )}
-                                                        {(student.status === 'SUBMITTED' || student.status === 'DISCONNECTED') && (
+                                                        {['IN_PROGRESS', 'WAITING', 'DISCONNECTED'].includes(student.status) && (
+                                                            <button
+                                                                onClick={() => {
+                                                                    setExtendTarget({ scope: 'student', student });
+                                                                    setExtendMinutes('10');
+                                                                    setExtendReason('');
+                                                                }}
+                                                                title="Add Exam Time"
+                                                                className="p-1.5 rounded-md text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 transition-colors"
+                                                            >
+                                                                <Clock size={18} />
+                                                            </button>
+                                                        )}
+                                                        {['SUBMITTED', 'FORCE_SUBMITTED', 'AUTO_SUBMITTED', 'DISCONNECTED', 'ENDED_BY_ADMIN'].includes(student.status) && (
                                                             <button onClick={() => setResumeStudent(student)} title="Resume Session" className="p-1.5 rounded-md text-slate-400 hover:text-blue-600 hover:bg-blue-50 transition-colors">
                                                                 <Play size={18} />
                                                             </button>

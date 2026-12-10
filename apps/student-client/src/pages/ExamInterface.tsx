@@ -13,8 +13,9 @@ import {
 import {
     Clock, CheckCircle2, Wifi, WifiOff, RefreshCcw,
     Bookmark, ChevronLeft, ChevronRight, AlertTriangle,
-    Flag, Circle, CheckCircle, Info, X, CloudCog, Lock
+    Flag, Circle, CheckCircle, Info, X, CloudCog, Lock, Calculator
 } from 'lucide-react';
+import ExamCalculator from '../components/ExamCalculator';
 
 const SOCKET_URL = ((import.meta as any).env?.VITE_SOCKET_URL || (import.meta as any).env?.VITE_API_URL || 'https://ew-exam-portal-backend.onrender.com')
     .replace(/\/+$/, '')
@@ -43,6 +44,7 @@ interface ExamInfo {
     duration_minutes: number;
     show_results_to_students: boolean;
     lock_question_navigation?: boolean;
+    calculator_enabled?: boolean;
     start_time?: string;
 }
 
@@ -51,11 +53,20 @@ interface ExamSession {
     exam: ExamInfo;
     questions: Question[];
     remaining_seconds?: number;
+    last_question_index?: number;
+    delivered_notifications?: number[];
     studentName: string;
     rollNumber: string;
     appVersion?: string;
     existingAnswers?: Record<string, string>;
 }
+
+const TIME_WARNING_THRESHOLDS = [1800, 600, 300, 120, 60] as const;
+
+const getTimeThresholdMessage = (thresholdSec: number): string => {
+    const mins = Math.round(thresholdSec / 60);
+    return mins === 1 ? '1 minute remaining.' : `${mins} minutes remaining.`;
+};
 
 type QuestionStatus = 'not_visited' | 'answered' | 'marked_review' | 'current' | 'locked';
 
@@ -70,7 +81,14 @@ export default function ExamInterface() {
         } catch { return null; }
     });
 
-    const [currentIdx, setCurrentIdx] = useState(0);
+    const [currentIdx, setCurrentIdx] = useState(() => {
+        if (!session || Boolean(session.exam?.lock_question_navigation)) return 0;
+        const maxIdx = Math.max(0, (session.questions?.length || 1) - 1);
+        const saved = typeof session.last_question_index === 'number' ? session.last_question_index : 0;
+        return Math.min(Math.max(0, saved), maxIdx);
+    });
+    const [showCalculator, setShowCalculator] = useState(false);
+    const [timeNotice, setTimeNotice] = useState<{ message: string; urgent: boolean } | null>(null);
     const [answers, setAnswers] = useState<Record<string, string | null>>({});
     const answersRef = useRef<Record<string, string | null>>({});
 
@@ -98,10 +116,16 @@ export default function ExamInterface() {
     const consecutiveSyncFailuresRef = useRef(0);
     const submittingRef = useRef(false);
     const submittedRef = useRef(false);
+    const currentIdxRef = useRef(currentIdx);
+    const deliveredNotifsRef = useRef<Set<number>>(new Set());
+    const timeNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const isElectron = typeof window !== 'undefined' && !!(window as any).electronAPI;
+
+    const calculatorEnabled = Boolean(session?.exam?.calculator_enabled);
 
     useEffect(() => { answersRef.current = answers; }, [answers]);
     useEffect(() => { submittedRef.current = submitted; }, [submitted]);
+    useEffect(() => { currentIdxRef.current = currentIdx; }, [currentIdx]);
 
     useEffect(() => {
         if (!session) { navigate('/'); }
@@ -275,11 +299,51 @@ export default function ExamInterface() {
     useEffect(() => {
         if (!session) return;
         const totalDurationSec = (session.exam.duration_minutes || 30) * 60;
-        if (typeof session.remaining_seconds === 'number' && session.remaining_seconds > 0) {
-            setTimeLeft(session.remaining_seconds);
-        } else {
-            setTimeLeft(totalDurationSec);
-        }
+        const initialSec = (typeof session.remaining_seconds === 'number' && session.remaining_seconds > 0)
+            ? session.remaining_seconds
+            : totalDurationSec;
+        setTimeLeft(initialSec);
+
+        // Restore delivered time thresholds from session + localStorage so reconnects never duplicate warnings
+        const merged = new Set<number>(
+            Array.isArray(session.delivered_notifications) ? session.delivered_notifications : []
+        );
+        try {
+            const rawNotifs = localStorage.getItem(`ew_time_notifs_${session.attemptId}`);
+            if (rawNotifs) {
+                const parsed = JSON.parse(rawNotifs);
+                if (Array.isArray(parsed)) {
+                    for (const t of parsed) {
+                        if (typeof t === 'number' && Number.isFinite(t)) merged.add(t);
+                    }
+                }
+            }
+        } catch {}
+        deliveredNotifsRef.current = merged;
+    }, [session]);
+
+    const showNonBlockingTimeNotice = useCallback((message: string, urgent = false) => {
+        setTimeNotice({ message, urgent });
+        if (timeNoticeTimerRef.current) clearTimeout(timeNoticeTimerRef.current);
+        timeNoticeTimerRef.current = setTimeout(() => {
+            setTimeNotice(null);
+            timeNoticeTimerRef.current = null;
+        }, 7000);
+    }, []);
+
+    const persistSessionMeta = useCallback(async (meta: { lastQuestionIndex?: number; deliveredNotifications?: number[] }) => {
+        if (!session || submittedRef.current) return;
+        try {
+            await fetch(`${API_URL}/api/attempts/${session.attemptId}/answers`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    answers: [],
+                    ...meta,
+                }),
+                signal: AbortSignal.timeout(6000),
+            });
+        } catch {}
     }, [session]);
 
     useEffect(() => {
@@ -292,6 +356,22 @@ export default function ExamInterface() {
                     return 0;
                 }
                 const next = prev - 1;
+
+                // Fire once-per-threshold notifications strictly on downward crossing of authoritative remaining clock
+                for (const threshold of TIME_WARNING_THRESHOLDS) {
+                    if (prev > threshold && next <= threshold && !deliveredNotifsRef.current.has(threshold)) {
+                        deliveredNotifsRef.current.add(threshold);
+                        const list = Array.from(deliveredNotifsRef.current);
+                        if (session?.attemptId) {
+                            try {
+                                localStorage.setItem(`ew_time_notifs_${session.attemptId}`, JSON.stringify(list));
+                            } catch {}
+                        }
+                        showNonBlockingTimeNotice(getTimeThresholdMessage(threshold), threshold <= 120);
+                        persistSessionMeta({ deliveredNotifications: list });
+                    }
+                }
+
                 try {
                     const raw = sessionStorage.getItem('examSession');
                     if (raw) {
@@ -304,7 +384,24 @@ export default function ExamInterface() {
             });
         }, 1000);
         return () => clearInterval(timer);
-    }, [submitted]);
+    }, [submitted, session, showNonBlockingTimeNotice, persistSessionMeta]);
+
+    // Sync active question index to sessionStorage & debounced backend recovery state
+    useEffect(() => {
+        if (!session || submitted) return;
+        try {
+            const raw = sessionStorage.getItem('examSession');
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                parsed.last_question_index = currentIdx;
+                sessionStorage.setItem('examSession', JSON.stringify(parsed));
+            }
+        } catch {}
+        const t = setTimeout(() => {
+            persistSessionMeta({ lastQuestionIndex: currentIdx });
+        }, 1500);
+        return () => clearTimeout(t);
+    }, [currentIdx, session, submitted, persistSessionMeta]);
 
     useEffect(() => {
         if (!session) return;
@@ -317,7 +414,7 @@ export default function ExamInterface() {
                 attemptId: session.attemptId,
                 name: session.studentName,
                 rollNumber: session.rollNumber,
-                appVersion: session.appVersion || '1.3',
+                appVersion: session.appVersion || '1.35',
             });
             flushQueuedSecurityEvents();
         });
@@ -348,6 +445,28 @@ export default function ExamInterface() {
         socket.on('announcement', (msg: string) => {
             setAnnouncement(msg);
             setTimeout(() => setAnnouncement(null), 8000);
+        });
+        socket.on('timer_extended', (payload: { attemptId: string; addedSeconds: number; newRemainingSeconds: number }) => {
+            if (!payload || payload.attemptId !== session.attemptId || submittedRef.current) return;
+            const nextSec = Math.max(1, Number(payload.newRemainingSeconds || 0));
+            setTimeLeft(nextSec);
+
+            // Recalculate future notification thresholds cleanly for extended time
+            const filtered = Array.from(deliveredNotifsRef.current).filter(t => t >= nextSec);
+            deliveredNotifsRef.current = new Set(filtered);
+            try {
+                localStorage.setItem(`ew_time_notifs_${session.attemptId}`, JSON.stringify(filtered));
+                const raw = sessionStorage.getItem('examSession');
+                if (raw) {
+                    const parsed = JSON.parse(raw);
+                    parsed.remaining_seconds = nextSec;
+                    parsed.delivered_notifications = filtered;
+                    sessionStorage.setItem('examSession', JSON.stringify(parsed));
+                }
+            } catch {}
+
+            const minsAdded = Math.round((payload.addedSeconds || 0) / 60);
+            showNonBlockingTimeNotice(`Exam time extended by +${minsAdded} minute${minsAdded === 1 ? '' : 's'} by administrator.`, false);
         });
         const heartbeat = setInterval(() => { socket.emit('heartbeat'); }, 30000);
         return () => {
@@ -406,7 +525,11 @@ export default function ExamInterface() {
                     const res = await fetch(`${API_URL}/api/attempts/${session.attemptId}/answers`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ answers: snapshot }),
+                        body: JSON.stringify({
+                            answers: snapshot,
+                            lastQuestionIndex: currentIdxRef.current,
+                            deliveredNotifications: Array.from(deliveredNotifsRef.current),
+                        }),
                         signal: AbortSignal.timeout(9000),
                     });
 
@@ -912,7 +1035,22 @@ export default function ExamInterface() {
                     </div>
                 </div>
 
-                <div className="flex items-center gap-4">
+                <div className="flex items-center gap-3">
+                    {calculatorEnabled && (
+                        <button
+                            type="button"
+                            onClick={() => setShowCalculator(prev => !prev)}
+                            className={`font-semibold px-3.5 py-2 rounded-xl transition-colors text-sm border flex items-center gap-2 ${
+                                showCalculator
+                                    ? 'bg-slate-900 text-white border-slate-900'
+                                    : 'bg-white hover:bg-slate-100 text-slate-700 border-slate-200 shadow-sm'
+                            }`}
+                            title="Open Scientific Calculator"
+                        >
+                            <Calculator size={16} />
+                            <span>Calculator</span>
+                        </button>
+                    )}
                     {!isNavLocked ? (
                         <button
                             onClick={() => setShowSubmitConfirm(true)}
@@ -962,6 +1100,20 @@ export default function ExamInterface() {
                     <Info className="text-amber-600" size={18} />
                     <p className="text-amber-900 text-sm font-medium">{announcement}</p>
                     <button onClick={() => setAnnouncement(null)} className="ml-auto text-amber-500 hover:text-amber-700"><X size={16}/></button>
+                </div>
+            )}
+
+            {timeNotice && (
+                <div className={`px-6 py-2.5 flex items-center gap-3 shrink-0 border-b ${
+                    timeNotice.urgent
+                        ? 'bg-red-600 text-white border-red-700'
+                        : 'bg-indigo-600 text-white border-indigo-700'
+                }`}>
+                    <Clock size={18} className="shrink-0" />
+                    <p className="text-sm font-bold">{timeNotice.message}</p>
+                    <button onClick={() => setTimeNotice(null)} className="ml-auto text-white/80 hover:text-white">
+                        <X size={16} />
+                    </button>
                 </div>
             )}
 
@@ -1216,6 +1368,11 @@ export default function ExamInterface() {
                 </aside>
 
             </div>
+
+            {/* ─── In-App Calculator (strictly gated on exam setting) ─────────── */}
+            {calculatorEnabled && showCalculator && (
+                <ExamCalculator onClose={() => setShowCalculator(false)} />
+            )}
 
             {/* ─── Submit Confirm Modal ────────────────────────────────────── */}
             {showSubmitConfirm && (

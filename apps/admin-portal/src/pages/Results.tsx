@@ -1,16 +1,21 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import toast from 'react-hot-toast';
 import api from '../lib/api';
 import socketService from '../lib/socket';
 import { 
     Trophy, 
-    BarChart2, 
     FileText, 
     Users, 
     Award, 
     Target,
-    Activity
+    Activity,
+    Trash2,
+    PlusCircle,
+    X,
+    AlertTriangle
 } from 'lucide-react';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -21,7 +26,19 @@ interface ResultsProps {
 
 export default function Results({ preSelectedExamId }: ResultsProps) {
     const navigate = useNavigate();
+    const queryClient = useQueryClient();
     const [selectedExamId, setSelectedExamId] = useState<string | null>(preSelectedExamId || null);
+    const [selectedResultIds, setSelectedResultIds] = useState<string[]>([]);
+    const [deleteTarget, setDeleteTarget] = useState<any | null>(null);
+    const [deleteReason, setDeleteReason] = useState('');
+    const [deleting, setDeleting] = useState(false);
+
+    // Grace marks modal state
+    const [showGraceModal, setShowGraceModal] = useState(false);
+    const [graceScope, setGraceScope] = useState<'all' | 'selected'>('all');
+    const [graceInput, setGraceInput] = useState('1');
+    const [graceReason, setGraceReason] = useState('');
+    const [applyingGrace, setApplyingGrace] = useState(false);
 
     const { data: exams } = useQuery({
         queryKey: ['exams'],
@@ -75,13 +92,95 @@ export default function Results({ preSelectedExamId }: ResultsProps) {
 
     const completedExams = exams?.filter((e: any) => ['ACTIVE', 'ENDED'].includes(e.status)) || [];
 
-    const topScore = results?.reduce((max: number, r: any) => Math.max(max, r.score || 0), 0) || 0;
-    const avgScore = results && results.length > 0
-        ? (results.reduce((sum: number, r: any) => sum + (r.score || 0), 0) / results.length).toFixed(1)
+    const sortedResults = results
+        ? [...results].sort((a: any, b: any) => (b.score || 0) - (a.score || 0))
+        : [];
+
+    const topScore = sortedResults.reduce((max: number, r: any) => Math.max(max, r.score || 0), 0) || 0;
+    const avgScore = sortedResults.length > 0
+        ? (sortedResults.reduce((sum: number, r: any) => sum + (r.score || 0), 0) / sortedResults.length).toFixed(1)
         : '0';
 
+    useEffect(() => {
+        setSelectedResultIds([]);
+    }, [selectedExamId]);
+
+    const toggleSelectResult = (resId: string) => {
+        setSelectedResultIds(prev =>
+            prev.includes(resId) ? prev.filter(id => id !== resId) : [...prev, resId]
+        );
+    };
+
+    const toggleSelectAll = () => {
+        if (!sortedResults.length) return;
+        if (selectedResultIds.length === sortedResults.length) {
+            setSelectedResultIds([]);
+        } else {
+            setSelectedResultIds(sortedResults.map((r: any) => r.result_id || r.id));
+        }
+    };
+
+    const handleDeleteResult = async () => {
+        if (!deleteTarget) return;
+        const targetExamId = deleteTarget.exam_id || deleteTarget.exam?.id || selectedExamId;
+        const targetResultId = deleteTarget.result_id || deleteTarget.id;
+        if (!targetExamId) {
+            toast.error('Unable to determine exam ID for this result.');
+            return;
+        }
+        setDeleting(true);
+        try {
+            await api.delete(`/exams/${targetExamId}/results/${targetResultId}`, {
+                data: { reason: deleteReason.trim() || undefined },
+            });
+            toast.success(`Deleted result for ${deleteTarget.student_name} (${deleteTarget.roll_number}).`);
+            setSelectedResultIds(prev => prev.filter(id => id !== targetResultId));
+            setDeleteTarget(null);
+            setDeleteReason('');
+            await refetch();
+            queryClient.invalidateQueries({ queryKey: ['results'] });
+        } catch (err: any) {
+            toast.error(err.response?.data?.error || 'Failed to delete result');
+        }
+        setDeleting(false);
+    };
+
+    const handleApplyGraceMarks = async (e: React.FormEvent) => {
+        e.preventDefault();
+        if (!selectedExamId) {
+            toast.error('Please select a specific exam first.');
+            return;
+        }
+        const parsedGrace = Number(graceInput);
+        if (!Number.isFinite(parsedGrace) || parsedGrace < 0) {
+            toast.error('Please enter a valid non-negative number of grace marks.');
+            return;
+        }
+        if (graceScope === 'selected' && selectedResultIds.length === 0) {
+            toast.error('Select at least one student result first.');
+            return;
+        }
+        setApplyingGrace(true);
+        try {
+            const { data } = await api.post(`/exams/${selectedExamId}/results/grace-marks`, {
+                graceMarks: parsedGrace,
+                scope: graceScope,
+                resultIds: graceScope === 'selected' ? selectedResultIds : undefined,
+                reason: graceReason.trim() || undefined,
+            });
+            toast.success(data.message || 'Grace marks applied successfully!');
+            setShowGraceModal(false);
+            setGraceReason('');
+            await refetch();
+            queryClient.invalidateQueries({ queryKey: ['results'] });
+        } catch (err: any) {
+            toast.error(err.response?.data?.error || 'Failed to apply grace marks');
+        }
+        setApplyingGrace(false);
+    };
+
     const generatePDF = () => {
-        if (!results || results.length === 0) return;
+        if (!sortedResults || sortedResults.length === 0) return;
 
         const doc = new jsPDF();
         
@@ -101,20 +200,24 @@ export default function Results({ preSelectedExamId }: ResultsProps) {
         doc.text(`Generated: ${new Date().toLocaleString()}`, 14, 36);
         
         // Stats
-        doc.text(`Total Submissions: ${results.length}`, 14, 44);
+        doc.text(`Total Submissions: ${sortedResults.length}`, 14, 44);
         doc.text(`Average Score: ${avgScore}`, 80, 44);
         doc.text(`Top Score: ${topScore}`, 140, 44);
 
         // Table
-        const tableData = results.sort((a: any, b: any) => (b.score || 0) - (a.score || 0)).map((r: any, index: number) => {
+        const tableData = sortedResults.map((r: any, index: number) => {
             const percentage = r.percentage !== undefined ? r.percentage : (r.total_marks > 0 ? Math.round((r.score / r.total_marks) * 100) : 0);
             const attempted = r.attempted !== undefined ? r.attempted : ((r.correct_count || 0) + (r.wrong_count || 0));
             const correct = r.correct_count ?? 0;
+            const orig = r.original_score ?? r.score ?? 0;
+            const grace = r.grace_marks ?? 0;
             return [
                 (index + 1).toString(),
                 r.student_name || '—',
                 r.roll_number || '—',
                 r.exam?.title || '—',
+                `${orig}`,
+                `+${grace}`,
                 `${r.score ?? '—'} (${percentage}%)`,
                 correct.toString(),
                 attempted.toString(),
@@ -126,11 +229,11 @@ export default function Results({ preSelectedExamId }: ResultsProps) {
 
         autoTable(doc, {
             startY: 52,
-            head: [['Rank', 'Student', 'Roll No.', 'Exam', 'Score', 'Correct', 'Attempted', 'Total Marks', 'Status', 'Submitted At']],
+            head: [['Rank', 'Student', 'Roll No.', 'Exam', 'Orig.', 'Grace', 'Final Score', 'Correct', 'Attempted', 'Max', 'Status', 'Submitted At']],
             body: tableData,
             theme: 'grid',
             headStyles: { fillColor: [15, 23, 42] },
-            styles: { fontSize: 8, cellPadding: 2.5 },
+            styles: { fontSize: 7.5, cellPadding: 2 },
             alternateRowStyles: { fillColor: [248, 250, 252] },
         });
 
@@ -165,6 +268,24 @@ export default function Results({ preSelectedExamId }: ResultsProps) {
                                 </svg>
                             </div>
                         </div>
+                        <button
+                            onClick={() => {
+                                if (!selectedExamId) {
+                                    toast.error('Select a specific exam from the dropdown first.');
+                                    return;
+                                }
+                                setGraceScope(selectedResultIds.length > 0 ? 'selected' : 'all');
+                                setShowGraceModal(true);
+                            }}
+                            disabled={!sortedResults.length}
+                            className="bg-indigo-50 border border-indigo-200 text-indigo-700 text-sm font-semibold py-2.5 px-4 rounded-md hover:bg-indigo-100 transition-colors shadow-sm flex items-center gap-2 shrink-0 disabled:opacity-50"
+                            title={selectedExamId ? 'Apply Common Grace Marks' : 'Select a specific exam to apply grace marks'}
+                        >
+                            <PlusCircle size={16} />
+                            <span className="hidden sm:inline">
+                                {selectedResultIds.length > 0 ? `Grace Marks (${selectedResultIds.length})` : 'Apply Grace Marks'}
+                            </span>
+                        </button>
                         <button 
                             onClick={generatePDF} 
                             className="bg-primary text-white text-sm font-medium py-2.5 px-4 rounded-md hover:bg-black transition-colors shadow-sm flex items-center gap-2 shrink-0"
@@ -243,29 +364,56 @@ export default function Results({ preSelectedExamId }: ResultsProps) {
                             <table className="w-full text-left border-collapse">
                                 <thead>
                                     <tr className="bg-white border-b border-slate-200">
+                                        {selectedExamId && (
+                                            <th className="px-4 py-3 w-10">
+                                                <input
+                                                    type="checkbox"
+                                                    checked={sortedResults.length > 0 && selectedResultIds.length === sortedResults.length}
+                                                    onChange={toggleSelectAll}
+                                                    className="w-4 h-4 accent-primary rounded cursor-pointer"
+                                                    title="Select all rows"
+                                                />
+                                            </th>
+                                        )}
                                         <th className="px-5 py-3 text-xs font-semibold text-slate-500 uppercase tracking-wider w-14">Rank</th>
                                         <th className="px-5 py-3 text-xs font-semibold text-slate-500 uppercase tracking-wider">Student</th>
                                         <th className="px-5 py-3 text-xs font-semibold text-slate-500 uppercase tracking-wider">Roll No.</th>
                                         <th className="px-5 py-3 text-xs font-semibold text-slate-500 uppercase tracking-wider">Exam</th>
-                                        <th className="px-5 py-3 text-xs font-semibold text-slate-500 uppercase tracking-wider">Score</th>
+                                        <th className="px-5 py-3 text-xs font-semibold text-slate-500 uppercase tracking-wider">Original</th>
+                                        <th className="px-5 py-3 text-xs font-semibold text-slate-500 uppercase tracking-wider">Grace</th>
+                                        <th className="px-5 py-3 text-xs font-semibold text-slate-500 uppercase tracking-wider">Final Score</th>
                                         <th className="px-5 py-3 text-xs font-semibold text-slate-500 uppercase tracking-wider">Correct</th>
                                         <th className="px-5 py-3 text-xs font-semibold text-slate-500 uppercase tracking-wider">Attempted</th>
-                                        <th className="px-5 py-3 text-xs font-semibold text-slate-500 uppercase tracking-wider">Total Marks</th>
+                                        <th className="px-5 py-3 text-xs font-semibold text-slate-500 uppercase tracking-wider">Max</th>
                                         <th className="px-5 py-3 text-xs font-semibold text-slate-500 uppercase tracking-wider">Status</th>
                                         <th className="px-5 py-3 text-xs font-semibold text-slate-500 uppercase tracking-wider">Submitted At</th>
+                                        <th className="px-4 py-3 text-xs font-semibold text-slate-500 uppercase tracking-wider text-right print:hidden">Actions</th>
                                     </tr>
                                 </thead>
                                 <tbody className="divide-y divide-slate-100">
-                                    {results.sort((a: any, b: any) => (b.score || 0) - (a.score || 0)).map((result: any, index: number) => {
+                                    {sortedResults.map((result: any, index: number) => {
+                                        const resRowId = result.result_id || result.id;
                                         const percentage = result.percentage !== undefined ? result.percentage : (result.total_marks > 0
                                             ? Math.round((result.score / result.total_marks) * 100)
                                             : 0);
                                         const attempted = result.attempted !== undefined ? result.attempted : ((result.correct_count || 0) + (result.wrong_count || 0));
                                         const correct = result.correct_count ?? 0;
                                         const isTopThree = index < 3;
+                                        const originalScore = result.original_score ?? result.score ?? 0;
+                                        const graceMarks = result.grace_marks ?? 0;
                                             
                                         return (
-                                            <tr key={result.id} className="hover:bg-slate-50 transition-colors">
+                                            <tr key={resRowId} className={`hover:bg-slate-50 transition-colors ${selectedResultIds.includes(resRowId) ? 'bg-indigo-50/40' : ''}`}>
+                                                {selectedExamId && (
+                                                    <td className="px-4 py-4">
+                                                        <input
+                                                            type="checkbox"
+                                                            checked={selectedResultIds.includes(resRowId)}
+                                                            onChange={() => toggleSelectResult(resRowId)}
+                                                            className="w-4 h-4 accent-primary rounded cursor-pointer"
+                                                        />
+                                                    </td>
+                                                )}
                                                 <td className="px-5 py-4">
                                                     <span className={`flex items-center justify-center w-6 h-6 rounded-full text-xs font-bold ${
                                                         index === 0 ? 'bg-amber-100 text-amber-700' :
@@ -288,6 +436,18 @@ export default function Results({ preSelectedExamId }: ResultsProps) {
                                                 </td>
                                                 <td className="px-5 py-4 text-sm text-slate-600 font-medium">
                                                     {result.exam?.title || '—'}
+                                                </td>
+                                                <td className="px-5 py-4 text-sm font-semibold text-slate-600">
+                                                    {originalScore}
+                                                </td>
+                                                <td className="px-5 py-4">
+                                                    {graceMarks > 0 ? (
+                                                        <span className="text-xs font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded">
+                                                            +{graceMarks}
+                                                        </span>
+                                                    ) : (
+                                                        <span className="text-xs text-slate-400">0</span>
+                                                    )}
                                                 </td>
                                                 <td className="px-5 py-4">
                                                     <div className="flex items-center gap-2">
@@ -320,6 +480,19 @@ export default function Results({ preSelectedExamId }: ResultsProps) {
                                                         month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'
                                                     }) : '—'}
                                                 </td>
+                                                <td className="px-4 py-4 text-right print:hidden">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                            setDeleteTarget(result);
+                                                            setDeleteReason('');
+                                                        }}
+                                                        title="Delete Result"
+                                                        className="p-1.5 rounded-md text-slate-400 hover:text-red-600 hover:bg-red-50 transition-colors"
+                                                    >
+                                                        <Trash2 size={16} />
+                                                    </button>
+                                                </td>
                                             </tr>
                                         );
                                     })}
@@ -329,6 +502,130 @@ export default function Results({ preSelectedExamId }: ResultsProps) {
                     )}
                 </div>
             </div>
+
+            {/* Delete Result Confirmation Modal */}
+            {deleteTarget && createPortal(
+                <div className="fixed inset-0 bg-slate-900/40 z-[100] flex items-center justify-center p-4 backdrop-blur-sm">
+                    <div className="bg-white rounded-xl shadow-xl border border-slate-200 w-full max-w-md overflow-hidden">
+                        <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
+                            <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                                <AlertTriangle size={18} className="text-red-600" />
+                                Delete Student Result?
+                            </h3>
+                            <button onClick={() => setDeleteTarget(null)} className="text-slate-400 hover:text-slate-600">
+                                <X size={18} />
+                            </button>
+                        </div>
+                        <div className="p-6 space-y-4">
+                            <p className="text-sm text-slate-700">
+                                This removes <strong>{deleteTarget.student_name}</strong> ({deleteTarget.roll_number}) from active exam results. Attempt answers and audit logs remain preserved in the database.
+                            </p>
+                            <div>
+                                <label className="block text-xs font-semibold text-slate-600 mb-1.5">Reason (Optional)</label>
+                                <input
+                                    type="text"
+                                    value={deleteReason}
+                                    onChange={e => setDeleteReason(e.target.value)}
+                                    placeholder="e.g. Disqualified / Test entry"
+                                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-red-500"
+                                />
+                            </div>
+                        </div>
+                        <div className="px-6 py-4 border-t border-slate-100 bg-slate-50 flex justify-end gap-3">
+                            <button onClick={() => setDeleteTarget(null)} className="px-4 py-2 text-sm font-medium text-slate-600 hover:bg-slate-200 rounded-lg">
+                                Cancel
+                            </button>
+                            <button
+                                onClick={handleDeleteResult}
+                                disabled={deleting}
+                                className="px-4 py-2 text-sm font-semibold bg-red-600 text-white rounded-lg hover:bg-red-700 disabled:opacity-50"
+                            >
+                                {deleting ? 'Deleting...' : 'Delete Result'}
+                            </button>
+                        </div>
+                    </div>
+                </div>,
+                document.body
+            )}
+
+            {/* Apply Common Grace Marks Modal */}
+            {showGraceModal && createPortal(
+                <div className="fixed inset-0 bg-slate-900/40 z-[100] flex items-center justify-center p-4 backdrop-blur-sm">
+                    <form onSubmit={handleApplyGraceMarks} className="bg-white rounded-xl shadow-xl border border-slate-200 w-full max-w-md overflow-hidden">
+                        <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
+                            <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                                <PlusCircle size={18} className="text-indigo-600" />
+                                Apply Common Grace Marks
+                            </h3>
+                            <button type="button" onClick={() => setShowGraceModal(false)} className="text-slate-400 hover:text-slate-600">
+                                <X size={18} />
+                            </button>
+                        </div>
+                        <div className="p-6 space-y-4">
+                            <div>
+                                <label className="block text-xs font-semibold text-slate-600 mb-2">Target Scope</label>
+                                <div className="grid grid-cols-2 gap-2">
+                                    <button
+                                        type="button"
+                                        onClick={() => setGraceScope('all')}
+                                        className={`px-3 py-2 rounded-lg text-xs font-semibold border transition-colors ${graceScope === 'all' ? 'bg-indigo-50 border-indigo-300 text-indigo-700' : 'bg-white border-slate-200 text-slate-600'}`}
+                                    >
+                                        All Results ({sortedResults.length})
+                                    </button>
+                                    <button
+                                        type="button"
+                                        disabled={selectedResultIds.length === 0}
+                                        onClick={() => setGraceScope('selected')}
+                                        className={`px-3 py-2 rounded-lg text-xs font-semibold border transition-colors disabled:opacity-40 ${graceScope === 'selected' ? 'bg-indigo-50 border-indigo-300 text-indigo-700' : 'bg-white border-slate-200 text-slate-600'}`}
+                                    >
+                                        Selected Only ({selectedResultIds.length})
+                                    </button>
+                                </div>
+                            </div>
+
+                            <div>
+                                <label className="block text-xs font-semibold text-slate-600 mb-1.5">Common Grace Marks</label>
+                                <input
+                                    type="number"
+                                    min="0"
+                                    step="0.5"
+                                    required
+                                    value={graceInput}
+                                    onChange={e => setGraceInput(e.target.value)}
+                                    className="w-full px-3 py-2 text-sm font-semibold border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                                />
+                                <p className="text-[11px] text-slate-500 mt-1.5 leading-relaxed">
+                                    Final marks are computed as <strong>min(Max Marks, Original Score + Grace Marks)</strong>. Re-applying replaces previous grace marks rather than stacking them (use 0 to clear grace marks).
+                                </p>
+                            </div>
+
+                            <div>
+                                <label className="block text-xs font-semibold text-slate-600 mb-1.5">Reason (Optional)</label>
+                                <input
+                                    type="text"
+                                    value={graceReason}
+                                    onChange={e => setGraceReason(e.target.value)}
+                                    placeholder="e.g. Question #4 ambiguous option credit"
+                                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                                />
+                            </div>
+                        </div>
+                        <div className="px-6 py-4 border-t border-slate-100 bg-slate-50 flex justify-end gap-3">
+                            <button type="button" onClick={() => setShowGraceModal(false)} className="px-4 py-2 text-sm font-medium text-slate-600 hover:bg-slate-200 rounded-lg">
+                                Cancel
+                            </button>
+                            <button
+                                type="submit"
+                                disabled={applyingGrace}
+                                className="px-5 py-2 text-sm font-semibold bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 disabled:opacity-50"
+                            >
+                                {applyingGrace ? 'Applying...' : 'Apply Grace Marks'}
+                            </button>
+                        </div>
+                    </form>
+                </div>,
+                document.body
+            )}
         </div>
     );
 }

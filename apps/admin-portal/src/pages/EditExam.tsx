@@ -16,7 +16,8 @@ import {
     RefreshCw,
     ArrowLeft,
     Lock,
-    QrCode
+    QrCode,
+    Calculator
 } from 'lucide-react';
 
 export default function EditExam() {
@@ -35,6 +36,7 @@ export default function EditExam() {
         show_results_to_students: false,
         lock_question_navigation: false,
         qr_verification_enabled: false,
+        calculator_enabled: false,
         status: 'DRAFT'
     });
     
@@ -56,6 +58,7 @@ export default function EditExam() {
                     show_results_to_students: res.data.show_results_to_students ?? false,
                     lock_question_navigation: Boolean(res.data.lock_question_navigation),
                     qr_verification_enabled: Boolean(res.data.qr_verification_enabled),
+                    calculator_enabled: Boolean(res.data.calculator_enabled),
                     status: res.data.status || 'DRAFT'
                 });
                 setLoading(false);
@@ -275,6 +278,22 @@ export default function EditExam() {
                                         <div className="w-11 h-6 bg-slate-300 peer-focus:outline-none peer-focus:ring-2 peer-focus:ring-offset-2 peer-focus:ring-primary rounded-full peer peer-checked:after:translate-x-5 peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-primary"></div>
                                     </label>
                                 </div>
+                                <div className="flex items-center justify-between p-4 rounded-lg border border-slate-200 bg-slate-50">
+                                    <div>
+                                        <h3 className="text-sm font-semibold text-slate-900">Calculator Required</h3>
+                                        <p className="text-xs text-slate-500 mt-0.5">Enable an in-app scientific calculator for students during this examination.</p>
+                                    </div>
+                                    <label className="relative inline-flex items-center cursor-pointer shrink-0 ml-4">
+                                        <input 
+                                            checked={examData.calculator_enabled} 
+                                            onChange={e => setExamData({...examData, calculator_enabled: e.target.checked})} 
+                                            className="sr-only peer" 
+                                            type="checkbox" 
+                                            disabled={isReadonly}
+                                        />
+                                        <div className="w-11 h-6 bg-slate-300 peer-focus:outline-none peer-focus:ring-2 peer-focus:ring-offset-2 peer-focus:ring-primary rounded-full peer peer-checked:after:translate-x-5 peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-primary"></div>
+                                    </label>
+                                </div>
                             </div>
                         </div>
 
@@ -358,6 +377,10 @@ export default function EditExam() {
                                     <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border ${examData.qr_verification_enabled ? 'bg-blue-50 border-blue-200 text-blue-700' : 'bg-slate-50 border-slate-200 text-slate-400'}`}>
                                         <QrCode size={14} className={examData.qr_verification_enabled ? "text-blue-600" : "text-slate-400"} />
                                         {examData.qr_verification_enabled ? 'QR Verification ON' : 'QR Verification OFF'}
+                                    </span>
+                                    <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border ${examData.calculator_enabled ? 'bg-indigo-50 border-indigo-200 text-indigo-700' : 'bg-slate-50 border-slate-200 text-slate-400'}`}>
+                                        <Calculator size={14} className={examData.calculator_enabled ? "text-indigo-600" : "text-slate-400"} />
+                                        {examData.calculator_enabled ? 'Calculator ON' : 'Calculator OFF'}
                                     </span>
                                 </div>
                             </div>

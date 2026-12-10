@@ -7,6 +7,7 @@ import {
     addQuestion,
     updateQuestion,
     deleteQuestion,
+    deleteAllQuestionsInCategory,
     bulkImport
 } from '../controllers/questionBankController';
 import { authMiddleware } from '../middleware/authMiddleware';
@@ -19,6 +20,7 @@ router.use(authMiddleware);
 // Categories
 router.get('/categories', getCategories);
 router.post('/categories', createCategory);
+router.delete('/categories/:categoryId/questions', deleteAllQuestionsInCategory);
 router.delete('/categories/:id', deleteCategory);
 
 // Questions

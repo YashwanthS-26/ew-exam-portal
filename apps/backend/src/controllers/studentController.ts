@@ -20,15 +20,26 @@ export type PersistAnswersResult =
     | { ok: true; saved: number }
     | { ok: false; status: number; error: string; terminal?: boolean };
 
+export interface PersistAnswersOptions {
+    lastQuestionIndex?: number;
+    deliveredNotifications?: number[];
+}
+
 /**
  * Validates and idempotently persists answers for an active attempt.
  * Shared between HTTP POST /answers and HTTP POST /submit fallback.
  */
 export const persistAnswersForAttempt = async (
     attemptId: string,
-    rawAnswers: IncomingAnswerItem[]
+    rawAnswers: IncomingAnswerItem[],
+    options?: PersistAnswersOptions
 ): Promise<PersistAnswersResult> => {
-    if (!attemptId || !Array.isArray(rawAnswers) || rawAnswers.length === 0) {
+    const hasAnswers = Array.isArray(rawAnswers) && rawAnswers.length > 0;
+    const hasMeta =
+        (typeof options?.lastQuestionIndex === 'number' && Number.isFinite(options.lastQuestionIndex) && options.lastQuestionIndex >= 0) ||
+        Array.isArray(options?.deliveredNotifications);
+
+    if (!attemptId || (!hasAnswers && !hasMeta)) {
         return { ok: false, status: 400, error: 'Invalid payload' };
     }
 
@@ -49,6 +60,29 @@ export const persistAnswersForAttempt = async (
             error: 'This examination attempt is already finalized and cannot be modified.',
             terminal: true,
         };
+    }
+
+    const nowISO = new Date().toISOString();
+
+    if (!hasAnswers) {
+        // Metadata-only update (current question index / delivered notifications)
+        const metaUpdate: Record<string, any> = { last_active_at: nowISO };
+        if (typeof options?.lastQuestionIndex === 'number' && Number.isFinite(options.lastQuestionIndex) && options.lastQuestionIndex >= 0) {
+            metaUpdate.last_question_index = Math.floor(options.lastQuestionIndex);
+        }
+        if (Array.isArray(options?.deliveredNotifications)) {
+            metaUpdate.delivered_notifications = Array.from(
+                new Set(options.deliveredNotifications.filter((n) => typeof n === 'number' && Number.isFinite(n)))
+            );
+        }
+        const { error: metaErr } = await supabase
+            .from('student_attempts')
+            .update(metaUpdate)
+            .eq('id', attemptId);
+        if (metaErr && metaErr.code !== '42703') {
+            console.warn('[saveAnswers] Optional metadata update failed:', metaErr.message);
+        }
+        return { ok: true, saved: 0 };
     }
 
     const assignedIds: string[] = Array.isArray(attempt.assigned_question_ids)
@@ -128,7 +162,6 @@ export const persistAnswersForAttempt = async (
         }
     }
 
-    const nowISO = new Date().toISOString();
     const upsertPayload = answers.map(a => ({
         attempt_id: attemptId,
         question_id: a.questionId,
@@ -143,6 +176,24 @@ export const persistAnswersForAttempt = async (
     if (error) {
         console.error('[saveAnswers] Supabase upsert error:', error);
         return { ok: false, status: 500, error: 'Failed to save answers' };
+    }
+
+    // Best-effort tracking of last_active_at, question index, and delivered notifications
+    const metaUpdate: Record<string, any> = { last_active_at: nowISO };
+    if (typeof options?.lastQuestionIndex === 'number' && Number.isFinite(options.lastQuestionIndex) && options.lastQuestionIndex >= 0) {
+        metaUpdate.last_question_index = Math.floor(options.lastQuestionIndex);
+    }
+    if (Array.isArray(options?.deliveredNotifications)) {
+        metaUpdate.delivered_notifications = Array.from(
+            new Set(options.deliveredNotifications.filter((n) => typeof n === 'number' && Number.isFinite(n)))
+        );
+    }
+    const { error: metaErr } = await supabase
+        .from('student_attempts')
+        .update(metaUpdate)
+        .eq('id', attemptId);
+    if (metaErr && metaErr.code !== '42703') {
+        console.warn('[saveAnswers] Optional metadata update warning:', metaErr.message);
     }
 
     if (attempt.exam_id) {
@@ -237,11 +288,16 @@ export const getQuestionsForAttempt = async (req: Request, res: Response) => {
 export const saveAnswers = async (req: Request, res: Response) => {
     try {
         const attemptId = String(req.params.attemptId || '').trim();
-        const { answers } = (req.body || {}) as {
+        const { answers, lastQuestionIndex, deliveredNotifications } = (req.body || {}) as {
             answers: IncomingAnswerItem[];
+            lastQuestionIndex?: number;
+            deliveredNotifications?: number[];
         };
 
-        const outcome = await persistAnswersForAttempt(attemptId, answers);
+        const outcome = await persistAnswersForAttempt(attemptId, answers || [], {
+            lastQuestionIndex,
+            deliveredNotifications,
+        });
         if (!outcome.ok) {
             return res.status(outcome.status).json({
                 error: outcome.error,
